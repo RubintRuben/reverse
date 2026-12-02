@@ -45,7 +45,7 @@
     {/if}
     <div class="shade"></div>
     {#if item.kind === 'clip'}
-      <span class="badge"><Icon name="play" size={10} fill />{fmtDuration(item.duration)}</span>
+      <span class="badge"><Icon name="play" size={10} fill />{fmtDuration(Math.round(item.duration))}</span>
     {:else}
       <span class="badge"><Icon name="image" size={11} />{item.width}×{item.height}</span>
     {/if}

@@ -36,7 +36,7 @@ export function installMocks() {
   const handlers = {
     get_settings: () => settings,
     set_settings: ({ settings: s }) => (settings = s),
-    get_status: () => ({ state: 'recording', encoder: 'h264_nvenc', width: 1920, height: 1080, fps: 60, seconds: 30, monitor: 'Display 1', audio: true, enabled: true, hotkeyErrors: [] }),
+    get_status: () => ({ state: 'recording', encoder: 'h264_nvenc', width: 1920, height: 1080, fps: 60, seconds: 30, monitor: 'Display 1', audio: true, game: 'Counter-Strike 2', enabled: true, hotkeyErrors: [] }),
     library_list: () => items,
     list_monitors: () => [{ id: '\\\\.\\DISPLAY1', label: 'Display 1 · 1920×1080 @ 144Hz', primary: true }],
     list_audio_devices: () => ({ outputs: [{ id: 'a', name: 'Speakers (Realtek)' }], inputs: [{ id: 'b', name: 'Microphone (USB)' }] }),

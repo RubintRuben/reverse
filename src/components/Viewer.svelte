@@ -234,11 +234,11 @@
           {#if isClip}
             <div class="controls">
               <button class="btn icon ghost" onclick={togglePlay}><Icon name={paused ? 'play' : 'pause'} size={18} fill /></button>
-              <span class="time">{fmtDuration(current)} <span class="faint">/ {fmtDuration(duration)}</span></span>
+              <span class="time">{fmtDuration(current)} <span class="faint">/ {fmtDuration(Math.round(duration))}</span></span>
               <div class="grow"></div>
               <div class="vol">
                 <button class="btn icon ghost sm" onclick={() => (muted = !muted)}><Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={17} /></button>
-                <input type="range" min="0" max="1" step="0.01" bind:value={volume} style="--p:{(muted ? 0 : volume) * 100}%" />
+                <input type="range" min="0" max="1" step="0.01" bind:value={volume} style="--f:{muted ? 0 : volume}" />
               </div>
               <Segmented
                 size="sm"
@@ -321,8 +321,9 @@
               <Segmented bind:value={opt.replace} options={[{ value: false, label: t('saveAsNew') }, { value: true, label: t('replaceOriginal') }]} />
             </div>
             <div class="grow"></div>
+            <div class="foot">
             <div class="summary">
-              <div><span class="faint">{t('duration')}</span><b>{fmtDuration(selLen)}</b></div>
+              <div><span class="faint">{t('duration')}</span><b>{fmtDuration(Math.round(selLen))}</b></div>
               <div><span class="faint">{t('size')}</span><b>~{fmtBytes(estSize)}</b></div>
             </div>
             <button class="btn primary big" disabled={exporting !== null || selLen < 0.5} onclick={doExport}>
@@ -333,6 +334,7 @@
                 <Icon name="export" size={17} />{t('export')}
               {/if}
             </button>
+            </div>
           </aside>
         {/if}
       </div>
@@ -341,8 +343,8 @@
 {/if}
 
 <style>
-  .viewer { position: fixed; inset: 38px 0 0 0; z-index: 100; background: var(--scrim); backdrop-filter: blur(8px); display: flex; }
-  .panel { flex: 1; margin: 0 10px 10px; border-radius: 18px; background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow-lg); display: flex; flex-direction: column; overflow: hidden; }
+  .viewer { position: fixed; inset: 42px 0 0 0; z-index: 100; background: var(--scrim); backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; padding: 18px 36px 26px; }
+  .panel { width: min(1320px, 100%); height: min(880px, 100%); border-radius: 18px; background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow-lg); display: flex; flex-direction: column; overflow: hidden; }
   header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
   .ttl { flex: 1; min-width: 0; }
   .name { display: flex; align-items: center; gap: 8px; max-width: 100%; font-size: 16px; font-weight: 700; color: var(--text); }
@@ -358,22 +360,24 @@
   .stage { position: relative; flex: 1; min-height: 0; border-radius: 14px; overflow: hidden; background: #000; display: grid; place-items: center; }
   .stage video { width: 100%; height: 100%; object-fit: contain; }
   .bigplay {
-    position: absolute; width: 74px; height: 74px; border-radius: 50%; display: grid; place-items: center; color: #fff;
-    background: rgb(0 0 0 / 0.45); backdrop-filter: blur(8px); border: 1px solid rgb(255 255 255 / 0.2); padding-left: 5px;
+    position: absolute; inset: 0; margin: auto; width: 74px; height: 74px; border-radius: 50%; display: grid; place-items: center; color: #fff;
+    background: rgb(0 0 0 / 0.45); backdrop-filter: blur(8px); border: 1px solid rgb(255 255 255 / 0.2); padding: 0 0 0 3px;
     transition: transform 200ms var(--spring), background 200ms;
   }
   .bigplay:hover { transform: scale(1.08); background: var(--accent); }
-  .imgwrap { width: 100%; height: 100%; overflow: auto; display: grid; place-items: center; cursor: zoom-in; }
-  .imgwrap img { max-width: 100%; max-height: 100%; object-fit: contain; transition: transform 300ms var(--ease); }
-  .imgwrap.zoomed { cursor: zoom-out; place-items: start; }
-  .imgwrap.zoomed img { max-width: none; max-height: none; }
+  .imgwrap { position: absolute; inset: 0; overflow: hidden; cursor: zoom-in; }
+  .imgwrap img { display: block; width: 100%; height: 100%; object-fit: contain; animation: imgIn 320ms var(--ease) both; }
+  .imgwrap.zoomed { overflow: auto; cursor: zoom-out; }
+  .imgwrap.zoomed img { width: auto; height: auto; max-width: none; max-height: none; margin: auto; }
+  @keyframes imgIn { from { opacity: 0; transform: scale(0.985); } }
   .controls { display: flex; align-items: center; gap: 8px; }
   .time { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13px; }
   .grow { flex: 1; }
   .vol { display: flex; align-items: center; gap: 4px; }
   .vol input {
     -webkit-appearance: none; appearance: none; width: 90px; height: 5px; border-radius: 9px; cursor: pointer;
-    background: linear-gradient(90deg, var(--accent), var(--accent-2)) 0 / var(--p) 100% no-repeat, var(--surface-3);
+    --stop: calc(6.5px + (100% - 13px) * var(--f));
+    background: linear-gradient(90deg, var(--accent), var(--accent-2) var(--stop), var(--surface-3) var(--stop));
   }
   .vol input::-webkit-slider-thumb { -webkit-appearance: none; width: 13px; height: 13px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 0.4); }
 
@@ -386,12 +390,30 @@
   .dim:first-of-type { border-radius: 10px 0 0 10px; }
   .sel { position: absolute; top: -2px; bottom: -2px; border: 2px solid var(--accent); border-radius: 8px; pointer-events: none; box-shadow: 0 0 18px -4px var(--accent); }
   .handle { position: absolute; top: -6px; bottom: -6px; width: 16px; translate: -50% 0; cursor: ew-resize; display: grid; place-items: center; z-index: 2; }
-  .handle span { width: 8px; height: 100%; border-radius: 5px; background: var(--accent); box-shadow: 0 2px 8px rgb(0 0 0 / 0.4); transition: transform 200ms var(--spring), width 150ms; }
-  .handle:hover span, .handle.active span { transform: scaleY(1.06); width: 10px; }
-  .head { position: absolute; top: -8px; bottom: -8px; width: 2px; translate: -1px 0; background: #fff; box-shadow: 0 0 6px rgb(0 0 0 / 0.6); pointer-events: none; z-index: 3; border-radius: 2px; }
-  .head::before { content: ''; position: absolute; top: -4px; left: -5px; width: 12px; height: 12px; border-radius: 50%; background: #fff; }
+  .handle span {
+    position: relative; width: 10px; height: 100%; border-radius: 6px; background: var(--accent);
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.45); transition: transform 220ms var(--spring), background 150ms;
+  }
+  .handle span::after {
+    content: ''; position: absolute; inset: 0; margin: auto; width: 2px; height: 16px; border-radius: 2px;
+    background: rgb(255 255 255 / 0.85);
+  }
+  .handle:hover span, .handle.active span { transform: scaleX(1.25); }
+  .head { position: absolute; top: -5px; bottom: -5px; width: 0; pointer-events: none; z-index: 3; }
+  .head::before {
+    content: ''; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; border-radius: 2px;
+    background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.25), 0 0 12px rgb(255 255 255 / 0.45);
+  }
+  .head::after {
+    content: ''; position: absolute; top: -5px; left: -6px; width: 12px; height: 12px; border-radius: 4px;
+    background: #fff; transform: rotate(45deg) scale(0.85); box-shadow: 0 2px 6px rgb(0 0 0 / 0.45);
+  }
 
   .exp { width: 310px; flex: none; border-left: 1px solid var(--border); padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; background: var(--bg-2); }
+  .foot {
+    position: sticky; bottom: -16px; margin: 0 -16px -16px; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 12px;
+    background: linear-gradient(transparent, var(--bg-2) 14px);
+  }
   .exp h3 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 15px; }
   .fld { display: flex; flex-direction: column; gap: 6px; }
   .fld > span { font-size: 12px; font-weight: 700; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.5px; }

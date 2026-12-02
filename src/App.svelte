@@ -59,7 +59,12 @@
 </div>
 
 <style>
-  .shell { position: relative; height: 100%; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+  .shell {
+    position: relative; height: 100%; display: flex; flex-direction: column; overflow: hidden; contain: paint;
+    background: var(--bg); border-radius: 14px; border: 1px solid color-mix(in srgb, var(--text) 13%, transparent);
+    transition: border-radius 180ms var(--ease);
+  }
+  :global(html[data-max]) .shell { border-radius: 0; border-color: transparent; }
   .glow {
     position: absolute; pointer-events: none; border-radius: 50%; filter: blur(80px); z-index: 0;
     transition: background 600ms var(--ease);

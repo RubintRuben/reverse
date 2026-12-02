@@ -173,6 +173,52 @@ pub fn apply_autostart(app: &AppHandle) {
 
 /// Watches the capture process: restarts it after crashes (with back-off),
 /// after the PC wakes from sleep, and when the display setup changes.
+/// Keeps a background recording of the current game's own window, so "clip
+/// the game" works even after alt-tabbing. Returns true when anything changed.
+fn track_game(st: &AppState) -> bool {
+    let want = st.settings.read().capture_target != "screen";
+    let mut r = st.recorder.lock();
+    let mut changed = false;
+    if !want {
+        if r.game_session().is_some() {
+            r.stop_game();
+            changed = true;
+        }
+        return changed;
+    }
+    if r.game_crashed() {
+        r.stop_game();
+        r.game_retry_at = Some(Instant::now() + Duration::from_secs(5));
+        changed = true;
+    }
+    let fg = win::foreground_window();
+    let candidate = if win::looks_like_game(&fg) {
+        Some(fg)
+    } else {
+        r.last_game.clone().filter(|g| win::window_alive(g.hwnd, g.pid))
+    };
+    match candidate {
+        Some(g) => {
+            let current = r.game_session().and_then(|s| s.window).map(|w| w.hwnd);
+            let can_retry = r.game_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
+            if current != Some(g.hwnd) && can_retry {
+                if r.start_game(&g).is_err() {
+                    r.game_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                }
+                changed = true;
+            }
+        }
+        None => {
+            if r.game_session().is_some() || r.last_game.is_some() {
+                r.stop_game();
+                r.last_game = None;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn spawn_watchdog(app: AppHandle) {
     std::thread::Builder::new()
         .name("watchdog".into())
@@ -220,6 +266,9 @@ fn spawn_watchdog(app: AppHandle) {
                 }
                 if running && age > Duration::from_secs(60) {
                     st.recorder.lock().failures = 0;
+                }
+                if running && track_game(&st) {
+                    emit_status(&app);
                 }
                 let stale = age > Duration::from_secs(20 * 3600);
                 if slept || display_changed || stale || (!running && Instant::now() >= backoff_until) {

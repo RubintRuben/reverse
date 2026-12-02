@@ -155,9 +155,10 @@
   animation-duration: 0ms !important;
 }
 
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; background-origin: border-box; }
 html, body, #app { margin: 0; height: 100%; overflow: hidden; }
-body { background: var(--bg); transition: background var(--dur) var(--ease), color var(--dur) var(--ease); }
+html, body { background: transparent; }
+body { transition: background var(--dur) var(--ease), color var(--dur) var(--ease); }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; padding: 0; }
 input, textarea { user-select: text; }

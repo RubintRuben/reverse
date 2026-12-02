@@ -12,13 +12,34 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub enum PendingKind {
     Clip { press_us: i64, session: Session },
-    Shot { frame: Frame, monitor: MonitorInfo },
+    Shot { press_us: i64, frame: Frame, monitor: MonitorInfo },
 }
 
 pub struct Pending {
     kind: PendingKind,
+    /// The window in the foreground when the key was pressed.
     window: WindowInfo,
+    /// The game recorded in the background (may not be in the foreground).
+    game: Option<Session>,
     id: u64,
+}
+
+impl Pending {
+    /// The window "Game window" refers to: the background-recorded game if
+    /// there is one, otherwise whatever app was in the foreground.
+    fn game_window(&self) -> Option<WindowInfo> {
+        if let Some(w) = self.game.as_ref().and_then(|g| g.window.clone()) {
+            return Some(w);
+        }
+        (!self.window.is_desktop && !self.window.is_self).then(|| self.window.clone())
+    }
+}
+
+fn play(app: &AppHandle, cue: Cue) {
+    let s = state(app).settings.read().clone();
+    if s.sound_enabled {
+        sound::play(cue, s.sound_volume);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,7 +95,7 @@ fn ask(app: &AppHandle, pending: Pending, monitor: Rect) {
     let payload = json!({
         "type": "picker",
         "kind": if clip { "clip" } else { "shot" },
-        "game": pending.window.display_name(),
+        "game": pending.game_window().map(|w| w.display_name()).unwrap_or_default(),
         "seconds": s.clip_seconds,
         "timeout": s.ask_timeout_ms,
         "id": pending.id,
@@ -102,23 +123,32 @@ pub fn clip_hotkey(app: &AppHandle) {
     let press_us = now_us();
     let window = win::foreground_window();
     let st = state(app);
-    let session = st.recorder.lock().session();
+    let (session, game) = {
+        let r = st.recorder.lock();
+        (r.session(), r.game_session())
+    };
     let s = st.settings.read().clone();
     let Some(mut session) = session else {
         let m = win::find_monitor(&s.monitor).map(|m| m.rect).unwrap_or_default();
         error(app, m, if s.buffer_enabled { "Recording is starting…" } else { "Recording is turned off" });
         return;
     };
+    // Instant feedback, like Medal: the moment is already safe in the buffer.
+    play(app, Cue::Clip);
     // The display may have changed resolution since recording started.
     if let Some(m) = win::monitors().into_iter().find(|m| m.handle == session.monitor.handle) {
         session.monitor = m;
     }
     let mon = session.monitor.rect;
-    let pending = Pending { kind: PendingKind::Clip { press_us, session }, window, id: next_id(app) };
-    let no_game = pending.window.is_desktop || pending.window.is_self;
-    match s.capture_target.as_str() {
-        "ask" if !no_game => ask(app, pending, mon),
-        "game" if !no_game => finish(app.clone(), pending, Target::Game),
+    let pending = Pending { kind: PendingKind::Clip { press_us, session }, window, game, id: next_id(app) };
+    dispatch(app, pending, mon, &s.capture_target);
+}
+
+fn dispatch(app: &AppHandle, pending: Pending, mon: Rect, target: &str) {
+    let has_game = pending.game_window().is_some();
+    match target {
+        "ask" if has_game => ask(app, pending, mon),
+        "game" if has_game => finish(app.clone(), pending, Target::Game),
         _ => finish(app.clone(), pending, Target::Screen),
     }
 }
@@ -127,9 +157,11 @@ pub fn shot_hotkey(app: &AppHandle) {
     if cycle_picker(app, false) {
         return;
     }
+    let press_us = now_us();
     let window = win::foreground_window();
     let st = state(app);
     let s = st.settings.read().clone();
+    let game = st.recorder.lock().game_session();
     let monitor = if window.is_desktop || window.is_self {
         win::find_monitor(&s.monitor)
     } else {
@@ -143,14 +175,10 @@ pub fn shot_hotkey(app: &AppHandle) {
             Ok(f) => f,
             Err(e) => return error(&app2, monitor.rect, e),
         };
+        play(&app2, Cue::Shot);
         let mon = monitor.rect;
-        let pending = Pending { kind: PendingKind::Shot { frame, monitor }, window, id: next_id(&app2) };
-        let no_game = pending.window.is_desktop || pending.window.is_self;
-        match s.capture_target.as_str() {
-            "ask" if !no_game => ask(&app2, pending, mon),
-            "game" if !no_game => finish(app2.clone(), pending, Target::Game),
-            _ => finish(app2.clone(), pending, Target::Screen),
-        }
+        let pending = Pending { kind: PendingKind::Shot { press_us, frame, monitor }, window, game, id: next_id(&app2) };
+        dispatch(&app2, pending, mon, &s.capture_target);
     });
 }
 
@@ -175,9 +203,14 @@ pub fn choose(app: &AppHandle, id: u64, choice: &str) {
 
 fn finish(app: AppHandle, pending: Pending, target: Target) {
     std::thread::spawn(move || {
+        let game_window = pending.game_window();
         let r = match pending.kind {
-            PendingKind::Clip { press_us, session } => finish_clip(&app, press_us, &session, &pending.window, target),
-            PendingKind::Shot { frame, monitor } => finish_shot(&app, frame, &monitor, &pending.window, target),
+            PendingKind::Clip { press_us, session } => {
+                finish_clip(&app, press_us, &session, pending.game.as_ref(), &pending.window, game_window.as_ref(), target)
+            }
+            PendingKind::Shot { press_us, frame, monitor } => {
+                finish_shot(&app, press_us, frame, &monitor, pending.game.as_ref(), &pending.window, game_window.as_ref(), target)
+            }
         };
         if let Err((mon, e)) = r {
             error(&app, mon, e);
@@ -185,39 +218,81 @@ fn finish(app: AppHandle, pending: Pending, target: Target) {
     });
 }
 
-fn finish_clip(app: &AppHandle, press_us: i64, session: &Session, window: &WindowInfo, target: Target) -> Result<(), (Rect, String)> {
+fn finish_clip(
+    app: &AppHandle,
+    press_us: i64,
+    session: &Session,
+    game: Option<&Session>,
+    fg: &WindowInfo,
+    game_window: Option<&WindowInfo>,
+    target: Target,
+) -> Result<(), (Rect, String)> {
     let mon = session.monitor.rect;
     let st = state(app);
     let s = st.settings.read().clone();
     let root = st.library.root();
     let dir = library::clips_dir(&root);
     std::fs::create_dir_all(&dir).map_err(|e| (mon, e.to_string()))?;
-    let game = if target == Target::Game { window.display_name() } else if window.is_desktop || window.is_self { "Desktop".to_string() } else { window.display_name() };
-    let stem = library::sanitize_file_name(&format!("{game} {}", timestamp()));
+    let name = match (target, game_window) {
+        (Target::Game, Some(w)) => w.display_name(),
+        _ if fg.is_desktop || fg.is_self => game_window.map(|w| w.display_name()).unwrap_or_else(|| "Desktop".into()),
+        _ => fg.display_name(),
+    };
+    let stem = library::sanitize_file_name(&format!("{name} {}", timestamp()));
     let out = library::unique_path(&dir, &stem, "mp4");
-    let crop = if target == Target::Game { recorder::crop_for_window(session, &window.client) } else { None };
 
-    if crop.is_some() {
-        notify(app, mon, json!({ "type": "toast", "variant": "saving", "title": "saving" }), None);
+    // 1) The game's own window recording: instant, and correct even when the
+    //    game is behind other windows.
+    let mut saved: Option<(f64, u32, u32)> = None;
+    if target == Target::Game {
+        if let Some(g) = game {
+            match recorder::save_clip(g, press_us, s.clip_seconds, None, &out) {
+                Ok(d) => saved = Some((d, g.out_w, g.out_h)),
+                Err(e) => eprintln!("game clip: {e}"),
+            }
+        }
     }
-    let duration = recorder::save_clip(session, press_us, s.clip_seconds, crop, &out).map_err(|e| (mon, e))?;
-    let (w, h) = crop.map(|r| (r.w as u32, r.h as u32)).unwrap_or((session.out_w, session.out_h));
+    // 2) Otherwise cut from the screen recording (cropped to the window when
+    //    the game is a non-fullscreen window in the foreground).
+    if saved.is_none() {
+        let crop = match (target, game_window) {
+            (Target::Game, Some(w)) => recorder::crop_for_window(session, &win::window_info(w.hwnd).client),
+            _ => None,
+        };
+        if crop.is_some() {
+            notify(app, mon, json!({ "type": "toast", "variant": "saving", "title": "saving" }), None);
+        }
+        let d = recorder::save_clip(session, press_us, s.clip_seconds, crop, &out).map_err(|e| (mon, e))?;
+        let (w, h) = crop.map(|r| (r.w as u32, r.h as u32)).unwrap_or((session.out_w, session.out_h));
+        saved = Some((d, w, h));
+    }
+    let (duration, w, h) = saved.unwrap();
     let item = st
         .library
-        .add(&out, Meta { title: stem.clone(), game, favorite: false, created: chrono::Local::now().timestamp_millis(), duration, width: w, height: h })
+        .add(&out, Meta { title: stem.clone(), game: name, favorite: false, created: chrono::Local::now().timestamp_millis(), duration, width: w, height: h })
         .ok_or((mon, "Library error".to_string()))?;
     let removed = st.library.enforce_limit(s.storage_limit_gb);
     notify(
         app,
         mon,
         json!({ "type": "toast", "variant": "clip", "title": "clipSaved", "seconds": duration.round(), "thumb": item.thumb, "id": item.id }),
-        Some(Cue::Clip),
+        None,
     );
     let _ = app.emit("library-changed", json!({ "added": item, "removed": removed }));
     Ok(())
 }
 
-fn finish_shot(app: &AppHandle, frame: Frame, monitor: &MonitorInfo, window: &WindowInfo, target: Target) -> Result<(), (Rect, String)> {
+#[allow(clippy::too_many_arguments)]
+fn finish_shot(
+    app: &AppHandle,
+    press_us: i64,
+    frame: Frame,
+    monitor: &MonitorInfo,
+    game: Option<&Session>,
+    fg: &WindowInfo,
+    game_window: Option<&WindowInfo>,
+    target: Target,
+) -> Result<(), (Rect, String)> {
     let mon = monitor.rect;
     let st = state(app);
     let s = st.settings.read().clone();
@@ -228,8 +303,26 @@ fn finish_shot(app: &AppHandle, frame: Frame, monitor: &MonitorInfo, window: &Wi
         px[3] = 255;
     }
     let mut img = image::RgbaImage::from_raw(fw, fh, rgba).ok_or((mon, "Bad frame".to_string()))?;
-    if target == Target::Game {
-        if let Some(r) = window.client.intersect(&mon) {
+    let window = match (target, game_window) {
+        (Target::Game, Some(w)) => w.clone(),
+        _ => fg.clone(),
+    };
+    // The game is behind other windows: take the picture from its own recording.
+    let from_game = target == Target::Game && game.is_some() && fg.hwnd != window.hwnd;
+    let mut cropped = false;
+    if from_game {
+        match recorder::frame_at(game.unwrap(), press_us) {
+            Ok(i) => {
+                img = i;
+                cropped = true;
+            }
+            Err(e) => eprintln!("game frame: {e}"),
+        }
+    }
+    if target == Target::Game && !cropped {
+        let fresh = win::window_info(window.hwnd);
+        let client = if fresh.client.w > 0 { fresh.client } else { window.client };
+        if let Some(r) = client.intersect(&mon) {
             let sx = fw as f64 / mon.w as f64;
             let sy = fh as f64 / mon.h as f64;
             let x = ((r.x - mon.x) as f64 * sx) as u32;
@@ -244,7 +337,7 @@ fn finish_shot(app: &AppHandle, frame: Frame, monitor: &MonitorInfo, window: &Wi
     let root = st.library.root();
     let dir = library::shots_dir(&root);
     std::fs::create_dir_all(&dir).map_err(|e| (mon, e.to_string()))?;
-    let game = window.display_name();
+    let game = if target == Target::Screen && (fg.is_desktop || fg.is_self) { "Desktop".to_string() } else { window.display_name() };
     let stem = library::sanitize_file_name(&format!("{game} {}", timestamp()));
     let ext = match s.screenshot_format.as_str() { "jpg" => "jpg", "webp" => "webp", _ => "png" };
     let out = library::unique_path(&dir, &stem, ext);
@@ -272,9 +365,16 @@ fn finish_shot(app: &AppHandle, frame: Frame, monitor: &MonitorInfo, window: &Wi
         }
     };
     write().map_err(|e| (mon, e))?;
-    if s.screenshot_clipboard {
-        copy_image(&img);
-    }
+    let copied = s.screenshot_clipboard && {
+        let png = if ext == "png" { std::fs::read(&out).ok() } else { None };
+        match copy_image(&img, png) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("clipboard: {e}");
+                false
+            }
+        }
+    };
     let item = st
         .library
         .add(&out, Meta { title: stem, game, favorite: false, created: chrono::Local::now().timestamp_millis(), duration: 0.0, width: w, height: h })
@@ -282,24 +382,52 @@ fn finish_shot(app: &AppHandle, frame: Frame, monitor: &MonitorInfo, window: &Wi
     notify(
         app,
         mon,
-        json!({ "type": "toast", "variant": "shot", "title": "shotSaved", "copied": s.screenshot_clipboard, "thumb": item.thumb, "id": item.id }),
-        Some(Cue::Shot),
+        json!({ "type": "toast", "variant": "shot", "title": "shotSaved", "copied": copied, "thumb": item.thumb, "id": item.id }),
+        None,
     );
     let _ = app.emit("library-changed", json!({ "added": item, "removed": 0 }));
     Ok(())
 }
 
-pub fn copy_image(img: &image::RgbaImage) {
-    let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-    let mut bmp = Vec::new();
-    if image::codecs::bmp::BmpEncoder::new(&mut bmp)
-        .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
-        .is_ok()
-    {
-        if let Ok(_clip) = clipboard_win::Clipboard::new_attempts(10) {
-            let _ = clipboard_win::raw::set_bitmap(&bmp);
+/// Puts the picture on the clipboard as CF_DIB (Paint, Office, games…) plus
+/// "PNG" (Discord, browsers, chat apps), so pasting works everywhere.
+pub fn copy_image(img: &image::RgbaImage, png: Option<Vec<u8>>) -> Result<(), String> {
+    let (w, h) = img.dimensions();
+    let mut dib = Vec::with_capacity(40 + (w * h * 4) as usize);
+    for v in [40u32, w] {
+        dib.extend_from_slice(&v.to_le_bytes());
+    }
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // bottom-up rows
+    dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&(w * h * 4).to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]); // resolution + palette fields
+    let raw = img.as_raw();
+    let stride = (w * 4) as usize;
+    for row in (0..h as usize).rev() {
+        for px in raw[row * stride..(row + 1) * stride].chunks_exact(4) {
+            dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
     }
+    let png = match png {
+        Some(p) => p,
+        None => {
+            use image::ImageEncoder;
+            let mut out = Vec::new();
+            image::codecs::png::PngEncoder::new_with_quality(&mut out, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub)
+                .write_image(raw, w, h, image::ExtendedColorType::Rgba8)
+                .map_err(|e| e.to_string())?;
+            out
+        }
+    };
+    let _clip = clipboard_win::Clipboard::new_attempts(20).map_err(|e| e.to_string())?;
+    // `set` empties the clipboard first, which also makes us its owner.
+    clipboard_win::raw::set(8 /* CF_DIB */, &dib).map_err(|e| e.to_string())?;
+    if let Some(fmt) = clipboard_win::raw::register_format("PNG") {
+        let _ = clipboard_win::raw::set_without_clear(fmt.get(), &png);
+    }
+    Ok(())
 }
 
 pub fn copy_files(paths: &[PathBuf]) -> Result<(), String> {

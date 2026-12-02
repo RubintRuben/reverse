@@ -141,6 +141,7 @@
 
 <style>
   :global(:root) { --accent: #8b6cff; --accent-2: #ff4f8b; }
+  :global(*), :global(*::before), :global(*::after) { box-sizing: border-box; background-origin: border-box; }
   :global(body) { font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; color: #fff; user-select: none; -webkit-font-smoothing: antialiased; }
   .root { position: fixed; inset: 0; padding: 6px; display: flex; flex-direction: column; gap: 8px; }
   .picker, .toast {

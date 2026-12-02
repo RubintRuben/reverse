@@ -59,9 +59,18 @@ struct Source {
     buf: Mutex<VecDeque<f32>>,
 }
 
+/// A second consumer of the mixed audio (the game-window recording). It is fed
+/// through a bounded queue so a stalled consumer can never block the main one.
+struct Secondary {
+    start_sample: u64,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
 pub struct AudioPipeline {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    epoch_us: i64,
+    secondary: Arc<Mutex<Option<Secondary>>>,
 }
 
 impl AudioPipeline {
@@ -71,8 +80,11 @@ impl AudioPipeline {
         mic: Option<String>,
         volumes: Arc<Volumes>,
         mut sink: impl Write + Send + 'static,
+        epoch_us: i64,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let secondary: Arc<Mutex<Option<Secondary>>> = Arc::new(Mutex::new(None));
+        let secondary_m = secondary.clone();
         let mut threads = Vec::new();
         let mut sources: Vec<(usize, Arc<Source>)> = Vec::new();
 
@@ -94,17 +106,22 @@ impl AudioPipeline {
             std::thread::Builder::new()
                 .name("audio-mix".into())
                 .spawn(move || {
-                    let start = Instant::now();
+                    // Sample n of the stream is the instant epoch_us + n / RATE, which is
+                    // exactly the clock the video timestamps use.
+                    let t0 = Instant::now();
+                    let u0 = crate::recorder::now_us();
                     let mut produced: u64 = 0;
                     let mut primed = [false; 2];
                     let mut out: Vec<f32> = Vec::new();
                     while !stop_m.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(10));
-                        let target = (start.elapsed().as_secs_f64() * RATE as f64) as u64;
-                        let n = (target - produced) as usize;
-                        if n == 0 {
+                        let now = u0 + t0.elapsed().as_micros() as i64;
+                        let target = ((now - epoch_us).max(0) as f64 * RATE as f64 / 1e6) as u64;
+                        if target <= produced {
                             continue;
                         }
+                        let n = (target - produced) as usize;
+                        let chunk_start = produced;
                         produced = target;
                         out.clear();
                         out.resize(n * 4, 0.0);
@@ -135,6 +152,21 @@ impl AudioPipeline {
                             }
                         }
                         let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) };
+                        {
+                            let mut sec = secondary_m.lock();
+                            let mut drop_it = false;
+                            if let Some(x) = sec.as_mut() {
+                                if target > x.start_sample {
+                                    let skip = x.start_sample.saturating_sub(chunk_start) as usize;
+                                    let part = bytes[skip * 16..].to_vec();
+                                    x.start_sample = target;
+                                    drop_it = x.tx.try_send(part).is_err();
+                                }
+                            }
+                            if drop_it {
+                                *sec = None;
+                            }
+                        }
                         if sink.write_all(bytes).is_err() {
                             break; // ffmpeg went away; the recorder watchdog restarts everything
                         }
@@ -143,7 +175,29 @@ impl AudioPipeline {
                 .expect("spawn mixer"),
         );
 
-        Self { stop, threads }
+        Self { stop, threads, epoch_us, secondary }
+    }
+
+    /// Starts feeding a copy of the mix to `sink`, beginning with the sample
+    /// that corresponds to the wall-clock time `start_us`.
+    pub fn attach(&self, mut sink: impl Write + Send + 'static, start_us: i64) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(300); // ~3 s
+        std::thread::Builder::new()
+            .name("audio-sink-2".into())
+            .spawn(move || {
+                for buf in rx {
+                    if sink.write_all(&buf).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        let start_sample = ((start_us - self.epoch_us).max(0) as f64 * RATE as f64 / 1e6).ceil() as u64;
+        *self.secondary.lock() = Some(Secondary { start_sample, tx });
+    }
+
+    pub fn detach(&self) {
+        *self.secondary.lock() = None;
     }
 
     pub fn stop(self) {

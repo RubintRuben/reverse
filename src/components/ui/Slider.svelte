@@ -10,7 +10,7 @@
     {max}
     {step}
     bind:value
-    style="--p:{pct}%"
+    style="--f:{pct / 100}"
     oninput={() => oninput?.(+value)}
     onchange={() => onchange?.(+value)} />
   <span class="val">{format(value)}</span>
@@ -21,7 +21,8 @@
   .val { min-width: 64px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13px; color: var(--text-2); }
   input {
     -webkit-appearance: none; appearance: none; flex: 1; height: 6px; border-radius: 99px; outline: none; cursor: pointer;
-    background: linear-gradient(90deg, var(--accent), var(--accent-2)) 0 / var(--p) 100% no-repeat, var(--surface-3);
+    --stop: calc(9px + (100% - 18px) * var(--f));
+    background: linear-gradient(90deg, var(--accent), var(--accent-2) var(--stop), var(--surface-3) var(--stop));
   }
   input::-webkit-slider-thumb {
     -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #fff;

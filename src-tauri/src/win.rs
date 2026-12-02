@@ -114,6 +114,8 @@ pub fn monitor_for_rect(r: &Rect) -> Option<MonitorInfo> {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInfo {
+    pub hwnd: usize,
+    pub pid: u32,
     pub title: String,
     pub exe: String,
     pub client: Rect,
@@ -142,11 +144,20 @@ impl WindowInfo {
 }
 
 pub fn foreground_window() -> WindowInfo {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return WindowInfo { is_desktop: true, ..Default::default() };
+    }
+    window_info(hwnd.0 as usize)
+}
+
+fn hwnd_of(h: usize) -> windows::Win32::Foundation::HWND {
+    windows::Win32::Foundation::HWND(h as *mut _)
+}
+
+pub fn window_info(h: usize) -> WindowInfo {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return WindowInfo { is_desktop: true, ..Default::default() };
-        }
+        let hwnd = hwnd_of(h);
         let mut class = [0u16; 128];
         let n = GetClassNameW(hwnd, &mut class);
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
@@ -167,8 +178,65 @@ pub fn foreground_window() -> WindowInfo {
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
         let client = Rect { x: pt.x, y: pt.y, w: rc.right - rc.left, h: rc.bottom - rc.top };
 
-        WindowInfo { title, exe, client, is_desktop, is_self }
+        WindowInfo { hwnd: h, pid, title, exe, client, is_desktop, is_self }
     }
+}
+
+/// The window still exists and belongs to the same process.
+pub fn window_alive(h: usize, pid: u32) -> bool {
+    unsafe {
+        let hwnd = hwnd_of(h);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut p = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut p));
+        p == pid
+    }
+}
+
+/// Apps that are never treated as games even when fullscreen.
+const NOT_GAMES: &[&str] = &[
+    "explorer", "chrome", "msedge", "firefox", "opera", "opera_gx", "brave", "vivaldi", "arc", "iexplore", "discord",
+    "discordptb", "discordcanary", "spotify", "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "riotclientux",
+    "riotclientservices", "obs64", "obs32", "medal", "code", "devenv", "rider64", "idea64", "notepad", "notepad++",
+    "winword", "excel", "powerpnt", "outlook", "onenote", "teams", "ms-teams", "slack", "telegram", "whatsapp", "zoom",
+    "vlc", "mpv", "mpc-hc64", "mpc-be64", "potplayermini64", "wmplayer", "photos", "microsoft.photos", "applicationframehost",
+    "systemsettings", "taskmgr", "searchhost", "searchapp", "shellexperiencehost", "startmenuexperiencehost", "textinputhost",
+    "lockapp", "windowsterminal", "cmd", "powershell", "pwsh", "conhost", "mstsc", "claude", "reverse", "acrobat", "acrord32",
+    "vmware", "virtualboxvm", "parsecd", "moonlight", "nvidia overlay", "gamebar", "xboxpcapp", "robloxstudiobeta",
+    "unity", "unrealeditor", "blender", "photoshop", "premiere pro", "afterfx", "resolve", "figma", "notion", "obsidian",
+];
+
+/// Folders that only contain games.
+const GAME_PATHS: &[&str] = &[
+    "/steamapps/common/", "/epic games/", "/riot games/", "/battle.net/", "/ubisoft game launcher/games/",
+    "/ea games/", "/electronic arts/", "/gog galaxy/games/", "/xboxgames/", "/roblox/versions/",
+    "/games/", "/rockstar games/", "/minecraft/", "/.minecraft/", "/hoyoplay/", "/genshin impact/",
+];
+
+const GAME_EXES: &[&str] = &["javaw", "robloxplayerbeta", "minecraft.windows", "league of legends", "valorant-win64-shipping", "cs2", "fortniteclient-win64-shipping"];
+
+/// Heuristic game detection (like Medal's, without a cloud database): a known
+/// game folder / executable, or any app that covers its whole monitor and
+/// isn't a browser, video player or other known non-game.
+pub fn looks_like_game(w: &WindowInfo) -> bool {
+    if w.is_desktop || w.is_self || w.exe.is_empty() || w.client.w < 320 || w.client.h < 240 {
+        return false;
+    }
+    let exe_l = w.exe.to_lowercase().replace('\\', "/");
+    let stem = std::path::Path::new(&exe_l).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if GAME_EXES.contains(&stem.as_str()) {
+        return true;
+    }
+    if NOT_GAMES.contains(&stem.as_str()) || exe_l.starts_with("c:/windows/") || exe_l.contains("/windowsapps/microsoft.") {
+        return false;
+    }
+    if GAME_PATHS.iter().any(|p| exe_l.contains(p)) {
+        return true;
+    }
+    // Fullscreen / borderless fullscreen.
+    monitor_for_rect(&w.client).map(|m| w.client.area() as f64 >= m.rect.area() as f64 * 0.98).unwrap_or(false)
 }
 
 fn process_path(pid: u32) -> Option<String> {
