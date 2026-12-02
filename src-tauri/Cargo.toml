@@ -30,7 +30,7 @@ trash = "5"
 clipboard-win = "5"
 
 [dependencies.windows]
-version = "0.1.1"
+version = "0.61"
 features = [
   "Win32_Foundation",
   "Win32_Graphics_Dxgi",

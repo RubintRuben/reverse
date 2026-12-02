@@ -16,7 +16,8 @@ $conf = $conf -replace '"version":\s*"[^"]+"', "`"version`": `"$Version`""
 [IO.File]::WriteAllText("$root/src-tauri/tauri.conf.json", $conf)
 
 $cargo = [IO.File]::ReadAllText("$root/src-tauri/Cargo.toml")
-$cargo = [regex]::Replace($cargo, '(?m)^version = "[^"]+"', "version = `"$Version`"", 1)
+# Only the [package] version (the first match), not dependency versions.
+$cargo = ([regex]'(?m)^version = "[^"]+"').Replace($cargo, "version = `"$Version`"", 1)
 [IO.File]::WriteAllText("$root/src-tauri/Cargo.toml", $cargo)
 
 # Native tools write progress to stderr; don't let PowerShell treat that as an error.
