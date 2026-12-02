@@ -1,0 +1,409 @@
+mod audio;
+mod capture;
+mod commands;
+mod encoder;
+mod export;
+mod library;
+mod overlay;
+mod recorder;
+mod settings;
+mod sound;
+mod win;
+
+use parking_lot::{Mutex, RwLock};
+use recorder::Recorder;
+use settings::Settings;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+pub struct AppState {
+    pub settings: RwLock<Settings>,
+    pub settings_path: PathBuf,
+    pub recorder: Mutex<Recorder>,
+    pub library: library::Library,
+    pub encoders: RwLock<Option<Vec<encoder::EncoderInfo>>>,
+    pub pending: Mutex<Option<capture::Pending>>,
+    pub pending_seq: AtomicU64,
+    pub quitting: AtomicBool,
+    pub hotkey_errors: Mutex<Vec<String>>,
+    pub hotkeys_suspended: AtomicBool,
+    pub default_buffer_dir: PathBuf,
+    /// Serialises recorder restarts.
+    pub restart_lock: Mutex<()>,
+}
+
+impl AppState {
+    pub fn buffer_root(&self) -> PathBuf {
+        let s = self.settings.read();
+        if s.buffer_dir.trim().is_empty() {
+            self.default_buffer_dir.clone()
+        } else {
+            PathBuf::from(s.buffer_dir.trim())
+        }
+    }
+}
+
+pub fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    // The main window is created on demand and destroyed when closed to the
+    // tray, so an idle Reverse uses only a few MB of RAM.
+    if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+        if let Ok(builder) = WebviewWindowBuilder::from_config(app, cfg) {
+            if let Ok(w) = builder.build() {
+                let _ = w.set_focus();
+            }
+        }
+    }
+}
+
+pub fn emit_status(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let status = commands::build_status(&st);
+    let _ = app.emit("status", status);
+    update_tray(app);
+}
+
+fn update_tray(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let on = st.recorder.lock().is_running();
+    if let Some(t) = app.tray_by_id("main") {
+        let _ = t.set_tooltip(Some(if on { "Reverse · recording" } else { "Reverse · paused" }));
+    }
+    if let Some(item) = app.try_state::<TrayItems>() {
+        let _ = item.toggle.set_text(if on { "Pause recording" } else { "Resume recording" });
+    }
+}
+
+struct TrayItems {
+    toggle: MenuItem<tauri::Wry>,
+}
+
+/// (Re)start or stop the capture pipeline according to the settings.
+pub fn apply_recorder(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let _guard = st.restart_lock.lock();
+    let s = st.settings.read().clone();
+    if !s.buffer_enabled {
+        st.recorder.lock().stop();
+        emit_status(app);
+        return;
+    }
+    // Wait for the encoder probe (runs once at start-up, < 1 s).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let encoders = loop {
+        if let Some(e) = st.encoders.read().clone() {
+            break e;
+        }
+        if Instant::now() > deadline {
+            break vec![];
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let enc = encoder::resolve(&s.encoder, &encoders);
+    let root = st.buffer_root();
+    let r = st.recorder.lock().start(&s, &enc, &root);
+    if let Err(e) = r {
+        let mut rec = st.recorder.lock();
+        rec.status.state = "error".into();
+        rec.status.error = Some(e);
+    }
+    emit_status(app);
+}
+
+pub fn apply_hotkeys(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let mut errors = Vec::new();
+    if !st.hotkeys_suspended.load(Ordering::Relaxed) {
+        let s = st.settings.read().clone();
+        let binds: [(&str, String, fn(&AppHandle)); 2] =
+            [("clip", s.hotkey_clip.clone(), capture::clip_hotkey), ("screenshot", s.hotkey_screenshot.clone(), capture::shot_hotkey)];
+        for (name, key, f) in binds {
+            if key.trim().is_empty() {
+                continue;
+            }
+            let r = gs.on_shortcut(key.as_str(), move |app, _sc, ev| {
+                if ev.state == ShortcutState::Pressed {
+                    f(app);
+                }
+            });
+            if r.is_err() {
+                errors.push(name.to_string());
+            }
+        }
+    }
+    *st.hotkey_errors.lock() = errors;
+}
+
+pub fn apply_overlay(app: &AppHandle) {
+    let s = app.state::<AppState>().settings.read().clone();
+    if s.overlay_notifications || s.capture_target == "ask" {
+        overlay::ensure(app);
+    } else {
+        overlay::destroy(app);
+    }
+}
+
+pub fn apply_autostart(app: &AppHandle) {
+    // Never register a development build to run at login.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let enabled = app.state::<AppState>().settings.read().autostart;
+    let al = app.autolaunch();
+    let cur = al.is_enabled().unwrap_or(false);
+    if enabled && !cur {
+        let _ = al.enable();
+    } else if !enabled && cur {
+        let _ = al.disable();
+    }
+}
+
+/// Watches the capture process: restarts it after crashes (with back-off),
+/// after the PC wakes from sleep, and when the display setup changes.
+fn spawn_watchdog(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("watchdog".into())
+        .spawn(move || {
+            let mut last_wall = recorder::now_us();
+            let mut backoff_until = Instant::now();
+            let mut monitors_sig = String::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(1000));
+                let st = app.state::<AppState>();
+                if st.quitting.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = recorder::now_us();
+                let slept = now - last_wall > 6_000_000 || now < last_wall;
+                last_wall = now;
+
+                // Only react to displays being added/removed: resolution changes
+                // (e.g. a game going fullscreen) are handled by the capture itself.
+                let sig: String = win::monitors().iter().map(|m| m.id.clone()).collect::<Vec<_>>().join("|");
+                let display_changed = !monitors_sig.is_empty() && sig != monitors_sig;
+                monitors_sig = sig;
+
+                let enabled = st.settings.read().buffer_enabled;
+                if !enabled {
+                    continue;
+                }
+                let (crashed, running, age, log) = {
+                    let mut r = st.recorder.lock();
+                    let crashed = r.has_crashed();
+                    let age = r.session().map(|s| s.started.elapsed()).unwrap_or_default();
+                    (crashed, r.is_running(), age, r.last_log())
+                };
+                if crashed {
+                    let mut r = st.recorder.lock();
+                    r.failures += 1;
+                    let n = r.failures.min(5);
+                    r.stop();
+                    r.status.state = "error".into();
+                    r.status.error = Some(if log.is_empty() { "The capture process stopped unexpectedly.".into() } else { log });
+                    backoff_until = Instant::now() + Duration::from_secs(1 << n);
+                    drop(r);
+                    emit_status(&app);
+                    continue;
+                }
+                if running && age > Duration::from_secs(60) {
+                    st.recorder.lock().failures = 0;
+                }
+                let stale = age > Duration::from_secs(20 * 3600);
+                if slept || display_changed || stale || (!running && Instant::now() >= backoff_until) {
+                    apply_recorder(&app);
+                    if !st.recorder.lock().is_running() {
+                        backoff_until = Instant::now() + Duration::from_secs(10);
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Reverse", true, None::<&str>)?;
+    let clip = MenuItem::with_id(app, "clip", "Save clip", true, None::<&str>)?;
+    let shot = MenuItem::with_id(app, "shot", "Take screenshot", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", "Pause recording", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&open, &sep, &clip, &shot, &toggle, &sep2, &quit])?;
+    app.manage(TrayItems { toggle });
+    TrayIconBuilder::with_id("main")
+        .icon(app.default_window_icon().cloned().unwrap())
+        .tooltip("Reverse")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "open" => show_main(app),
+            "clip" => capture::clip_hotkey(app),
+            "shot" => capture::shot_hotkey(app),
+            "toggle" => {
+                let st = app.state::<AppState>();
+                {
+                    let mut s = st.settings.write();
+                    s.buffer_enabled = !s.buffer_enabled;
+                    let _ = s.save(&st.settings_path);
+                }
+                let _ = app.emit("settings-changed", st.settings.read().clone());
+                let app = app.clone();
+                std::thread::spawn(move || apply_recorder(&app));
+            }
+            "quit" => {
+                app.state::<AppState>().quitting.store(true, Ordering::Relaxed);
+                app.state::<AppState>().recorder.lock().stop();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let minimized_arg = std::env::args().any(|a| a == "--minimized");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let cfg_dir = app.path().app_config_dir()?;
+            let settings_path = cfg_dir.join("settings.json");
+            let mut s = Settings::load(&settings_path);
+            if s.library_dir.trim().is_empty() {
+                let videos = app.path().video_dir().unwrap_or_else(|_| app.path().home_dir().unwrap_or_default());
+                s.library_dir = videos.join("Reverse").to_string_lossy().to_string();
+            }
+            if s.language == "auto" {
+                // resolved by the UI; keep "auto"
+            }
+            let _ = s.save(&settings_path);
+            let lib_root = s.library_path();
+            let _ = std::fs::create_dir_all(library::clips_dir(&lib_root));
+            let _ = std::fs::create_dir_all(library::shots_dir(&lib_root));
+            let _ = app.asset_protocol_scope().allow_directory(&lib_root, true);
+
+            let default_buffer_dir = app.path().app_local_data_dir()?.join("buffer");
+            let start_hidden = minimized_arg && s.start_minimized;
+            let volumes = audio::Volumes::new(s.system_volume, s.mic_volume);
+
+            app.manage(AppState {
+                settings: RwLock::new(s.clone()),
+                settings_path,
+                recorder: Mutex::new(Recorder::new(volumes)),
+                library: library::Library::new(lib_root),
+                encoders: RwLock::new(None),
+                pending: Mutex::new(None),
+                pending_seq: AtomicU64::new(0),
+                quitting: AtomicBool::new(false),
+                hotkey_errors: Mutex::new(vec![]),
+                hotkeys_suspended: AtomicBool::new(false),
+                default_buffer_dir,
+                restart_lock: Mutex::new(()),
+            });
+
+            {
+                let h = handle.clone();
+                app.state::<AppState>().library.start_worker(move |id, thumb| {
+                    let _ = h.emit("thumb", serde_json::json!({ "id": id, "thumb": thumb }));
+                });
+            }
+
+            build_tray(&handle)?;
+            apply_hotkeys(&handle);
+            apply_overlay(&handle);
+            apply_autostart(&handle);
+
+            // Probe encoders, then start the replay buffer – off the UI thread.
+            let h = handle.clone();
+            std::thread::spawn(move || {
+                let list = encoder::probe();
+                *h.state::<AppState>().encoders.write() = Some(list);
+                apply_recorder(&h);
+                spawn_watchdog(h.clone());
+            });
+
+            if !start_hidden || !s.onboarded {
+                show_main(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { .. } = event {
+                    let app = window.app_handle();
+                    let st = app.state::<AppState>();
+                    if !st.settings.read().close_to_tray {
+                        st.quitting.store(true, Ordering::Relaxed);
+                        st.recorder.lock().stop();
+                        app.exit(0);
+                    }
+                    // Otherwise the window is destroyed and Reverse keeps running in the tray.
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::set_settings,
+            commands::get_status,
+            commands::list_monitors,
+            commands::list_audio_devices,
+            commands::list_encoders,
+            commands::library_list,
+            commands::library_rename,
+            commands::library_favorite,
+            commands::library_delete,
+            commands::library_reveal,
+            commands::library_copy,
+            commands::open_library_folder,
+            commands::get_filmstrip,
+            commands::export_clip,
+            commands::save_clip_now,
+            commands::take_screenshot_now,
+            commands::overlay_choose,
+            commands::overlay_idle,
+            commands::suspend_hotkeys,
+            commands::prepare_update,
+            commands::storage_info,
+            commands::quit_app,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Reverse");
+
+    app.run(|app, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            let st = app.state::<AppState>();
+            if code.is_none() && !st.quitting.load(Ordering::Relaxed) {
+                // Last window closed – keep running in the tray.
+                api.prevent_exit();
+            } else {
+                st.recorder.lock().stop();
+            }
+        }
+    });
+}

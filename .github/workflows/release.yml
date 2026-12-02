@@ -1,0 +1,52 @@
+name: Release
+
+# Push a tag like v0.2.0 (or run ./scripts/release.ps1 0.2.0) to publish a
+# release. The installer, the signed update package and latest.json are
+# uploaded, and every installed copy of Reverse offers the update in-app.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Fetch FFmpeg
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - name: Build and publish
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Reverse v__VERSION__
+          releaseBody: |
+            Download **Reverse_x.y.z_x64-setup.exe** below to install.
+            Already installed? Reverse updates itself — just click "Update now" in the app.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true

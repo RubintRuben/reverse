@@ -1,0 +1,282 @@
+//! Audio capture: WASAPI loopback (what you hear) + microphone.
+//!
+//! Each source runs on its own lightweight thread and lets Windows convert to
+//! 48 kHz float stereo for us (AUTOCONVERTPCM), so there is no resampling code
+//! here. A mixer thread paced by the system clock emits a continuous 4 channel
+//! stream (system L/R + mic L/R) into ffmpeg's stdin – silence is generated
+//! when nothing is playing, which keeps audio and video perfectly aligned.
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::core::GUID;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::*;
+
+pub const RATE: u32 = 48_000;
+const PRIME_FRAMES: usize = (RATE as usize * 30) / 1000; // 30 ms
+const MAX_FRAMES: usize = (RATE as usize * 250) / 1000; // 250 ms
+const KEEP_FRAMES: usize = (RATE as usize * 60) / 1000; // 60 ms
+
+const LOOPBACK: u32 = 0x0002_0000;
+const AUTOCONVERTPCM: u32 = 0x8000_0000;
+const SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
+const BUFFERFLAGS_SILENT: u32 = 0x2;
+const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+}
+
+pub struct Volumes {
+    system: AtomicU32,
+    mic: AtomicU32,
+}
+
+impl Volumes {
+    pub fn new(system: f32, mic: f32) -> Arc<Self> {
+        Arc::new(Self { system: AtomicU32::new(system.to_bits()), mic: AtomicU32::new(mic.to_bits()) })
+    }
+    pub fn set(&self, system: f32, mic: f32) {
+        self.system.store(system.to_bits(), Ordering::Relaxed);
+        self.mic.store(mic.to_bits(), Ordering::Relaxed);
+    }
+    fn get(&self, idx: usize) -> f32 {
+        f32::from_bits(if idx == 0 { &self.system } else { &self.mic }.load(Ordering::Relaxed))
+    }
+}
+
+struct Source {
+    buf: Mutex<VecDeque<f32>>,
+}
+
+pub struct AudioPipeline {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl AudioPipeline {
+    /// `system` / `mic`: None = disabled, Some("") = default device, Some(id) = specific device.
+    pub fn start(
+        system: Option<String>,
+        mic: Option<String>,
+        volumes: Arc<Volumes>,
+        mut sink: impl Write + Send + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        let mut sources: Vec<(usize, Arc<Source>)> = Vec::new();
+
+        for (idx, dev) in [(0usize, system), (1usize, mic)] {
+            let Some(dev) = dev else { continue };
+            let src = Arc::new(Source { buf: Mutex::new(VecDeque::with_capacity(MAX_FRAMES * 2)) });
+            sources.push((idx, src.clone()));
+            let stop = stop.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("audio-src-{idx}"))
+                    .spawn(move || capture_thread(idx == 0, dev, src, stop))
+                    .expect("spawn audio thread"),
+            );
+        }
+
+        let stop_m = stop.clone();
+        threads.push(
+            std::thread::Builder::new()
+                .name("audio-mix".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    let mut produced: u64 = 0;
+                    let mut primed = [false; 2];
+                    let mut out: Vec<f32> = Vec::new();
+                    while !stop_m.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let target = (start.elapsed().as_secs_f64() * RATE as f64) as u64;
+                        let n = (target - produced) as usize;
+                        if n == 0 {
+                            continue;
+                        }
+                        produced = target;
+                        out.clear();
+                        out.resize(n * 4, 0.0);
+                        for (idx, src) in &sources {
+                            let vol = volumes.get(*idx);
+                            let mut q = src.buf.lock();
+                            let avail = q.len() / 2;
+                            if avail > MAX_FRAMES {
+                                // Device clock drifted ahead – drop the oldest audio.
+                                let drop = (avail - KEEP_FRAMES) * 2;
+                                q.drain(..drop);
+                            }
+                            let avail = q.len() / 2;
+                            if !primed[*idx] {
+                                if avail >= PRIME_FRAMES {
+                                    primed[*idx] = true;
+                                } else {
+                                    continue;
+                                }
+                            }
+                            let take = avail.min(n);
+                            let ch = idx * 2;
+                            for (i, s) in q.drain(..take * 2).enumerate() {
+                                out[(i / 2) * 4 + ch + (i % 2)] = s * vol;
+                            }
+                            if take < n {
+                                primed[*idx] = false; // underrun: re-buffer before continuing
+                            }
+                        }
+                        let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) };
+                        if sink.write_all(bytes).is_err() {
+                            break; // ffmpeg went away; the recorder watchdog restarts everything
+                        }
+                    }
+                })
+                .expect("spawn mixer"),
+        );
+
+        Self { stop, threads }
+    }
+
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+}
+
+fn capture_thread(loopback: bool, device_id: String, src: Arc<Source>, stop: Arc<AtomicBool>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    while !stop.load(Ordering::Relaxed) {
+        // Returns when the device disappears or (for "default") the default changes.
+        let _ = unsafe { run_capture(loopback, &device_id, &src, &stop) };
+        src.buf.lock().clear();
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    unsafe { CoUninitialize() };
+}
+
+unsafe fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+}
+
+unsafe fn device_id(d: &IMMDevice) -> String {
+    d.GetId().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s }).unwrap_or_default()
+}
+
+unsafe fn run_capture(loopback: bool, id: &str, src: &Source, stop: &AtomicBool) -> windows::core::Result<()> {
+    let en = enumerator()?;
+    let flow = if loopback { eRender } else { eCapture };
+    let device = if id.is_empty() {
+        en.GetDefaultAudioEndpoint(flow, eConsole)?
+    } else {
+        en.GetDevice(&windows::core::HSTRING::from(id))?
+    };
+    let current_id = device_id(&device);
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+
+    let fmt = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
+            nChannels: 2,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+        dwChannelMask: 0x3,
+        SubFormat: IEEE_FLOAT,
+    };
+    let mut flags = AUTOCONVERTPCM | SRC_DEFAULT_QUALITY;
+    if loopback {
+        flags |= LOOPBACK;
+    }
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt.Format, None)?;
+    let capture: IAudioCaptureClient = client.GetService()?;
+    client.Start()?;
+
+    let mut last_default_check = Instant::now();
+    let result = (|| -> windows::core::Result<()> {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+            loop {
+                let n = capture.GetNextPacketSize()?;
+                if n == 0 {
+                    break;
+                }
+                let mut data: *mut u8 = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut bflags = 0u32;
+                capture.GetBuffer(&mut data, &mut frames, &mut bflags, None, None)?;
+                {
+                    let mut q = src.buf.lock();
+                    if bflags & BUFFERFLAGS_SILENT != 0 || data.is_null() {
+                        q.extend(std::iter::repeat(0.0f32).take(frames as usize * 2));
+                    } else {
+                        let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
+                        q.extend(s.iter().copied());
+                    }
+                    let cap = MAX_FRAMES * 4;
+                    if q.len() > cap {
+                        let d = q.len() - cap;
+                        q.drain(..d);
+                    }
+                }
+                capture.ReleaseBuffer(frames)?;
+            }
+            // Follow the Windows default device like Medal does.
+            if id.is_empty() && last_default_check.elapsed() > Duration::from_secs(2) {
+                last_default_check = Instant::now();
+                if let Ok(d) = en.GetDefaultAudioEndpoint(flow, eConsole) {
+                    if device_id(&d) != current_id {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = client.Stop();
+    result
+}
+
+pub fn list_devices(capture: bool) -> Vec<AudioDevice> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let r = (|| -> windows::core::Result<Vec<AudioDevice>> {
+            let en = enumerator()?;
+            let col = en.EnumAudioEndpoints(if capture { eCapture } else { eRender }, DEVICE_STATE_ACTIVE)?;
+            let mut out = Vec::new();
+            for i in 0..col.GetCount()? {
+                let d = col.Item(i)?;
+                let id = device_id(&d);
+                let name = d
+                    .OpenPropertyStore(STGM_READ)
+                    .and_then(|ps| ps.GetValue(&PKEY_Device_FriendlyName))
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|_| id.clone());
+                out.push(AudioDevice { id, name });
+            }
+            Ok(out)
+        })();
+        r.unwrap_or_default()
+    }
+}
