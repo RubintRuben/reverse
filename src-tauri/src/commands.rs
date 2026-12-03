@@ -17,13 +17,27 @@ pub struct Status {
     pub recorder: RecorderStatus,
     pub enabled: bool,
     pub hotkey_errors: Vec<String>,
+    /// Start of the running screen recording (ms since the Unix epoch).
+    pub recording_since: Option<i64>,
+    /// A finished screen recording is being written to disk.
+    pub recording_saving: bool,
+    /// A game is in the foreground right now.
+    pub game_in_front: bool,
 }
 
 pub fn build_status(st: &AppState) -> Status {
+    // One lock at a time: guards created inside a struct literal live until
+    // the end of the statement, so locking screen_rec twice here would deadlock.
+    let recorder = st.recorder.lock().status.clone();
+    let recording_since = st.screen_rec.lock().as_ref().map(|r| r.started_ms);
+    let recording_saving = st.recording.load(Ordering::SeqCst) && recording_since.is_none();
     Status {
-        recorder: st.recorder.lock().status.clone(),
+        recorder,
         enabled: st.settings.read().buffer_enabled,
         hotkey_errors: st.hotkey_errors.lock().clone(),
+        recording_since,
+        recording_saving,
+        game_in_front: st.game_in_front.load(Ordering::Relaxed),
     }
 }
 
@@ -56,7 +70,7 @@ pub fn set_settings(app: AppHandle, st: State<AppState>, mut settings: Settings)
     if settings.system_volume != old.system_volume || settings.mic_volume != old.mic_volume {
         st.recorder.lock().volumes.set(settings.system_volume, settings.mic_volume);
     }
-    if settings.hotkey_clip != old.hotkey_clip || settings.hotkey_screenshot != old.hotkey_screenshot {
+    if settings.hotkey_clip != old.hotkey_clip || settings.hotkey_screenshot != old.hotkey_screenshot || settings.hotkey_record != old.hotkey_record {
         crate::apply_hotkeys(&app);
     }
     if settings.autostart != old.autostart {
@@ -255,6 +269,7 @@ pub fn prepare_update(st: State<AppState>) {
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle, st: State<AppState>) {
+    crate::finish_recording(&app);
     st.quitting.store(true, Ordering::Relaxed);
     st.recorder.lock().stop();
     app.exit(0);
@@ -307,4 +322,9 @@ pub fn storage_info(st: State<AppState>) -> StorageInfo {
         library_dir: root.to_string_lossy().to_string(),
         buffer_dir: buf.to_string_lossy().to_string(),
     }
+}
+
+#[tauri::command]
+pub fn toggle_recording(app: AppHandle) {
+    std::thread::spawn(move || crate::screenrec::toggle(&app));
 }

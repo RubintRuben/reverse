@@ -16,6 +16,7 @@ export const app = $state({
   t: makeT('en'),
   lang: 'en',
   systemDark: true,
+  wallpapers: null, // { workshop, assets, items, installed:Set } from wallpaper_env
 });
 
 let toastId = 0;
@@ -47,10 +48,40 @@ export function setSetting(patch) {
   }, 220);
 }
 
+/** Saves immediately (the backend must know e.g. a new custom theme before it is shown). */
+export async function setSettingNow(patch) {
+  clearTimeout(saveTimer);
+  Object.assign(app.settings, patch);
+  const s = await invoke('set_settings', { settings: $state.snapshot(app.settings) });
+  Object.assign(app.settings, s);
+  applyLook();
+}
+
+export function customTheme(theme = app.settings?.theme) {
+  if (!theme?.startsWith('custom:')) return null;
+  return app.settings.customThemes?.find((c) => c.id === theme.slice(7)) ?? null;
+}
+
 export function themeName() {
   const th = app.settings?.theme ?? 'system';
   if (th === 'system') return app.systemDark ? 'dark' : 'light';
+  if (th.startsWith('custom:')) {
+    const c = customTheme(th);
+    if (!c) return app.systemDark ? 'dark' : 'light';
+    return c.base === 'light' ? 'custom-light' : 'custom';
+  }
   return th;
+}
+
+export async function loadWallpapers(force = false) {
+  if (app.wallpapers && !force) return app.wallpapers;
+  try {
+    const env = await invoke('wallpaper_env');
+    app.wallpapers = { ...env, installed: new Set(env.items.map((i) => i.id)) };
+  } catch {
+    app.wallpapers = { workshop: null, assets: null, items: [], installed: new Set() };
+  }
+  return app.wallpapers;
 }
 
 export function applyLook() {
@@ -58,9 +89,13 @@ export function applyLook() {
   if (!s) return;
   const root = document.documentElement;
   root.dataset.theme = themeName();
+  if (s.theme?.startsWith('wp-') || customTheme()) root.dataset.wp = s.theme.startsWith('wp-') ? s.theme.slice(3) : 'custom';
+  else delete root.dataset.wp;
   root.dataset.anim = s.animations ? 'on' : 'off';
-  if (s.accent) root.style.setProperty('--accent', s.accent);
+  const accent = s.accent || customTheme()?.accent || '';
+  if (accent) root.style.setProperty('--accent', accent);
   else root.style.removeProperty('--accent');
+  root.dataset.fx = s.backgroundFx === false ? 'off' : 'on';
   const lang = resolveLang(s.language);
   if (lang !== app.lang) {
     app.lang = lang;
@@ -85,6 +120,7 @@ export const api = {
   exportClip: (id, options) => invoke('export_clip', { id, options }),
   saveClip: () => invoke('save_clip_now'),
   screenshot: () => invoke('take_screenshot_now'),
+  toggleRecording: () => invoke('toggle_recording'),
   monitors: () => invoke('list_monitors'),
   audioDevices: () => invoke('list_audio_devices'),
   encoders: () => invoke('list_encoders'),
@@ -132,7 +168,7 @@ export async function init() {
   listen('notify', (e) => {
     const p = e.payload;
     if (p.variant === 'error') toast(p.title, 'error');
-    else if (p.variant === 'clip') toast(app.t('clipSaved'), 'success', { thumb: p.thumb });
+    else if (p.variant === 'clip') toast(p.title === 'recSaved' ? app.t('recSaved') : p.title === 'achievementClip' ? app.t('achievementClip') : app.t('clipSaved'), 'success', { thumb: p.thumb });
     else if (p.variant === 'shot') toast(app.t('shotSaved'), 'success', { thumb: p.thumb });
   });
   app.ready = true;

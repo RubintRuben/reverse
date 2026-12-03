@@ -325,12 +325,22 @@ impl Library {
 
     /// Register a freshly saved file. Generates its thumbnail synchronously so
     /// the toast / library can show it immediately.
+    /// The id and thumbnail path a file will have once it is added.
+    pub fn id_and_thumb(&self, path: &Path) -> Option<(String, PathBuf)> {
+        let root = self.root();
+        let rel = path.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+        let thumb = thumbs_dir(&root).join(format!("{}.jpg", hash(&rel)));
+        Some((rel, thumb))
+    }
+
     pub fn add(&self, path: &Path, meta: Meta) -> Option<MediaItem> {
         let root = self.root();
         let rel = path.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
         let video = rel.starts_with("Clips");
         let thumb = thumbs_dir(&root).join(format!("{}.jpg", hash(&rel)));
-        make_thumb(path, &thumb, video, meta.duration);
+        if !thumb.exists() {
+            make_thumb(path, &thumb, video, meta.duration);
+        }
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let mut g = self.inner.lock();
         if g.index.is_empty() {

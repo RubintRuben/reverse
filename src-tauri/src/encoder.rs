@@ -129,6 +129,16 @@ pub fn video_args(p: &VideoParams) -> Vec<String> {
     a
 }
 
+/// MP4 options without +faststart (for clips and recordings, which must be
+/// written as fast as possible).
+pub fn mp4_tag_args(encoder: &str) -> Vec<String> {
+    if encoder.starts_with("hevc") {
+        vec!["-tag:v".to_string(), "hvc1".to_string()]
+    } else {
+        vec![]
+    }
+}
+
 /// Extra muxer args for writing MP4 files that play nicely everywhere.
 pub fn mp4_args(encoder: &str) -> Vec<String> {
     let mut a = vec!["-movflags".to_string(), "+faststart".to_string()];

@@ -163,8 +163,11 @@ pub fn window_info(h: usize) -> WindowInfo {
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
         let is_desktop = matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
 
+        // InternalGetWindowText never sends WM_GETTEXT: GetWindowTextW does
+        // for our own windows, which deadlocks when the UI thread is waiting
+        // on a lock the caller holds.
         let mut title = [0u16; 512];
-        let n = GetWindowTextW(hwnd, &mut title);
+        let n = windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText(hwnd, &mut title);
         let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
 
         let mut pid = 0u32;

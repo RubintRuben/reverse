@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions for the Reverse windows",
-  "windows": ["main", "overlay"],
+  "windows": ["main", "overlay", "recind"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

@@ -1,7 +1,15 @@
 <script>
+  import { app } from '../../lib/state.svelte.js';
+  import { pixelPath, pixelGrid } from '../../lib/pixelicon.js';
+
   let { name, size = 18, stroke = 2, fill = false, class: cls = '' } = $props();
   const P = {
     grid: 'M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z',
+    record: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',
+    trophy: 'M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0zM17 5h3v2a3 3 0 0 1-3 3M7 5H4v2a3 3 0 0 0 3 3',
+    upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12',
+    plus: 'M12 5v14M5 12h14',
+    wand: 'M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8L19 13M15 9h.01M17.8 6.2L19 5M3 21l9-9M12.2 6.2L11 5',
     gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
     film: 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4',
     image: 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21',
@@ -13,7 +21,8 @@
     edit: 'M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z',
     scissors: 'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12',
     export: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3',
-    play: 'M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z',
+    // shifted left so its box sits (optically) centred: the tip is rounder than the back
+    play: 'M5.4 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L6.9 3.64A1 1 0 0 0 5.4 4.5z',
     pause: 'M7 4h3v16H7zM14 4h3v16h-3z',
     volume: 'M11 5L6 9H2v6h4l5 4zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14',
     mute: 'M11 5L6 9H2v6h4l5 4zM23 9l-6 6M17 9l6 6',
@@ -46,16 +55,24 @@
     checkSquare: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
     zoom: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35M11 8v6M8 11h6',
   };
+  // Minecraft theme: the same icons as pixel art.
+  const grid = $derived(app.settings?.theme === 'wp-minecraft' && P[name] ? pixelGrid(size) : 0);
+  const pixels = $derived(grid ? pixelPath(P[name], grid, stroke, fill) : '');
 </script>
 
-<svg
-  class={cls}
-  width={size}
-  height={size}
-  viewBox="0 0 24 24"
-  fill={fill ? 'currentColor' : 'none'}
-  stroke="currentColor"
-  stroke-width={stroke}
-  stroke-linecap="round"
-  stroke-linejoin="round"
-  aria-hidden="true"><path d={P[name] ?? ''} /></svg>
+{#if grid}
+  <svg class={cls} width={size} height={size} viewBox="0 0 {grid} {grid}" shape-rendering="crispEdges" fill="currentColor" aria-hidden="true"
+    ><path d={pixels} /></svg>
+{:else}
+  <svg
+    class={cls}
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill={fill ? 'currentColor' : 'none'}
+    stroke="currentColor"
+    stroke-width={stroke}
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"><path d={P[name] ?? ''} /></svg>
+{/if}

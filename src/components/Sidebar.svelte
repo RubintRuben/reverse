@@ -13,6 +13,21 @@
   const label = $derived(
     state === 'recording' ? app.t('recording') : state === 'starting' ? app.t('starting') : state === 'error' ? app.t('error') : app.t('recordingOff'),
   );
+  // Screen recorder timer
+  let now = $state(Date.now());
+  const recSince = $derived(st?.recordingSince ?? null);
+  $effect(() => {
+    if (!recSince) return;
+    now = Date.now();
+    const id = setInterval(() => (now = Date.now()), 500);
+    return () => clearInterval(id);
+  });
+  const recTime = $derived.by(() => {
+    if (!recSince) return '';
+    const s = Math.max(0, Math.floor((now - recSince) / 1000));
+    const p = (n) => String(n).padStart(2, '0');
+    return s >= 3600 ? `${Math.floor(s / 3600)}:${p(Math.floor((s % 3600) / 60))}:${p(s % 60)}` : `${p(Math.floor(s / 60))}:${p(s % 60)}`;
+  });
   const encName = $derived(
     (st?.encoder || '').replace('h264_', 'H.264 ').replace('hevc_', 'HEVC ').replace('av1_', 'AV1 ').replace('libx264', 'x264 CPU').toUpperCase(),
   );
@@ -59,6 +74,15 @@
         <Icon name="camera" size={15} /> <span class="kbd">{prettyKey(app.settings.hotkeyScreenshot) || '—'}</span>
       </button>
     </div>
+    <button class="rec" class:on={!!recSince} class:busy={st?.recordingSaving} onclick={() => api.toggleRecording()} disabled={st?.recordingSaving}>
+      {#if st?.recordingSaving}
+        <span class="spin"></span><span class="rl">{app.t('recSaving')}</span>
+      {:else if recSince}
+        <span class="rdot"></span><span class="rl">{app.t('stopRecording')}</span><span class="rt">{recTime}</span>
+      {:else}
+        <span class="rdot idle"></span><span class="rl">{app.t('recordScreen')}</span><span class="kbd">{prettyKey(app.settings.hotkeyRecord) || '—'}</span>
+      {/if}
+    </button>
   </div>
 </aside>
 
@@ -112,4 +136,20 @@
   .act:hover { background: var(--surface-3); color: var(--text); }
   .act:active { transform: scale(0.96); }
   .act .kbd { height: 20px; font-size: 11px; padding: 0 5px; }
+  .rec {
+    position: relative; overflow: hidden; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px; margin-top: 2px;
+    border-radius: 10px; background: var(--surface-2); color: var(--text-2); font-weight: 650; font-size: 12.5px;
+    transition: background 200ms var(--ease), color 200ms var(--ease), transform 120ms, box-shadow 300ms var(--ease);
+  }
+  .rec:hover { background: var(--surface-3); color: var(--text); }
+  .rec:active { transform: scale(0.97); }
+  .rec .rl { flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rec .kbd { height: 20px; font-size: 11px; padding: 0 5px; }
+  .rdot { width: 10px; height: 10px; border-radius: 50%; background: #ff2d4a; flex: none; }
+  .rdot.idle { background: transparent; box-shadow: inset 0 0 0 2px currentColor; }
+  .rec.on { color: #fff; background: linear-gradient(135deg, #ff2d4a, #ff6a3d); box-shadow: 0 8px 22px -10px #ff2d4a; }
+  .rec.on .rdot { background: #fff; animation: pulse 1.4s infinite var(--ease); }
+  .rt { font-variant-numeric: tabular-nums; font-weight: 800; }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--surface-3); border-top-color: var(--accent); animation: spin 0.8s linear infinite; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
 </style>

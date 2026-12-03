@@ -18,6 +18,8 @@ pub enum Cue {
     Clip,
     Shot,
     Error,
+    RecStart,
+    RecStop,
 }
 
 /// Stereo 16-bit PCM WAV.
@@ -187,10 +189,18 @@ fn render(cue: Cue) -> Mix {
             m.add(0.0, 0.0, &thump);
             m.add(0.062, 0.1, &close);
             m.add(0.062, 0.0, &thump);
-            // A tiny high sparkle: "saved".
-            m.add(0.1, 0.25, &bell(2637.02, 0.3, 0.16));
             reverb(&mut m, 0.12);
             normalize(&mut m, 0.85);
+            m
+        }
+        Cue::RecStart | Cue::RecStop => {
+            // Two quick soft "pings": rising = recording, falling = stopped.
+            let mut m = Mix::new(0.42);
+            let (a, b) = if matches!(cue, Cue::RecStart) { (880.0, 1318.51) } else { (1318.51, 880.0) };
+            m.add(0.0, -0.15, &bell(a, 0.3, 0.5));
+            m.add(0.075, 0.15, &bell(b, 0.3, 0.55));
+            reverb(&mut m, 0.12);
+            normalize(&mut m, 0.8);
             m
         }
         Cue::Error => {

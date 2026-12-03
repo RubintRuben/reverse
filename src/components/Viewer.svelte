@@ -361,7 +361,7 @@
   .stage video { width: 100%; height: 100%; object-fit: contain; }
   .bigplay {
     position: absolute; inset: 0; margin: auto; width: 74px; height: 74px; border-radius: 50%; display: grid; place-items: center; color: #fff;
-    background: rgb(0 0 0 / 0.45); backdrop-filter: blur(8px); border: 1px solid rgb(255 255 255 / 0.2); padding: 0 0 0 3px;
+    background: rgb(0 0 0 / 0.45); backdrop-filter: blur(8px); border: 1px solid rgb(255 255 255 / 0.2); padding: 0;
     transition: transform 200ms var(--spring), background 200ms;
   }
   .bigplay:hover { transform: scale(1.08); background: var(--accent); }

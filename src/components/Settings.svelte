@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
+  import { pageIn } from '../lib/motion.js';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { getVersion } from '@tauri-apps/api/app';
   import Icon from './ui/Icon.svelte';
@@ -11,6 +12,7 @@
   import Select from './ui/Select.svelte';
   import Slider from './ui/Slider.svelte';
   import HotkeyInput from './ui/HotkeyInput.svelte';
+  import ThemePicker from './ThemePicker.svelte';
   import { app, api, setSetting } from '../lib/state.svelte.js';
   import { checkForUpdate } from '../lib/updater.svelte.js';
   import { fmtBytes, fmtLength } from '../lib/i18n.js';
@@ -29,6 +31,8 @@
   const sections = [
     { id: 'recording', icon: 'film', key: 'sRecording' },
     { id: 'audio', icon: 'speaker', key: 'sAudio' },
+    { id: 'recorder', icon: 'record', key: 'sRecorder' },
+    { id: 'achievements', icon: 'trophy', key: 'sAchievements' },
     { id: 'hotkeys', icon: 'keyboard', key: 'sHotkeys' },
     { id: 'screenshots', icon: 'camera', key: 'sScreenshots' },
     { id: 'storage', icon: 'drive', key: 'sStorage' },
@@ -109,12 +113,15 @@
 
   <div class="scroll">
     {#key section}
-      <div class="pane" in:fly={{ x: 16, duration: 320, easing: cubicOut }}>
+      <div class="pane" in:pageIn={{ x: 16, duration: 320, easing: cubicOut }}>
         {#if section === 'recording'}
           <h2>{t('sRecording')}</h2>
           <div class="card">
             <Row label={t('bufferEnabled')} hint={t('bufferEnabledHint')} icon="film">
               <Toggle checked={s.bufferEnabled} onchange={(v) => setSetting({ bufferEnabled: v })} />
+            </Row>
+            <Row label={t('clipClipboard')} hint={t('clipClipboardHint')} icon="copy">
+              <Toggle checked={s.clipClipboard} onchange={(v) => setSetting({ clipClipboard: v })} />
             </Row>
             <Row label={t('clipLength')} hint={t('clipLengthHint')} vertical>
               <div class="chips">
@@ -255,7 +262,50 @@
             <Row label={t('hotkeyShot')} icon="camera" hint={app.status?.hotkeyErrors?.includes('screenshot') ? t('hotkeyTaken') : ''}>
               <HotkeyInput value={s.hotkeyScreenshot} error={app.status?.hotkeyErrors?.includes('screenshot')} onchange={(v) => setSetting({ hotkeyScreenshot: v })} />
             </Row>
+            <Row label={t('hotkeyRecord')} icon="record" hint={app.status?.hotkeyErrors?.includes('record') ? t('hotkeyTaken') : ''}>
+              <HotkeyInput value={s.hotkeyRecord} error={app.status?.hotkeyErrors?.includes('record')} onchange={(v) => setSetting({ hotkeyRecord: v })} />
+            </Row>
           </div>
+        {:else if section === 'recorder'}
+          <h2>{t('sRecorder')}</h2>
+          <p class="lead">{t('recHint')}</p>
+          <div class="card">
+            <Row label={t('hotkeyRecord')} icon="record" hint={app.status?.hotkeyErrors?.includes('record') ? t('hotkeyTaken') : ''}>
+              <HotkeyInput value={s.hotkeyRecord} error={app.status?.hotkeyErrors?.includes('record')} onchange={(v) => setSetting({ hotkeyRecord: v })} />
+            </Row>
+            <Row label={t('recIndicator')} hint={t('recIndicatorHint')}>
+              <Toggle checked={s.recordIndicator} onchange={(v) => setSetting({ recordIndicator: v })} />
+            </Row>
+            <Row label={t('recIndicatorPos')} disabled={!s.recordIndicator}>
+              <div class="posgrid two">
+                {#each ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as p}
+                  <button class="pos" class:on={s.recordIndicatorPosition === p} aria-label={p} onclick={() => setSetting({ recordIndicatorPosition: p })}><span class="rdot"></span></button>
+                {/each}
+              </div>
+            </Row>
+          </div>
+          <button class="btn primary" onclick={() => api.toggleRecording()}>
+            <Icon name="record" size={15} />{app.status?.recordingSince ? t('stopRecording') : t('recordScreen')}
+          </button>
+        {:else if section === 'achievements'}
+          <h2>{t('sAchievements')}</h2>
+          <div class="card">
+            <Row label={t('achievementClips')} hint={t('achievementClipsHint')} icon="trophy">
+              <Toggle checked={s.achievementClips} onchange={(v) => setSetting({ achievementClips: v })} />
+            </Row>
+            <Row label={t('achievementSeconds')} disabled={!s.achievementClips} vertical>
+              <div class="chips">
+                {#each [10, 15, 20, 30, 45, 60] as l}
+                  <button class="chip" class:on={s.achievementSeconds === l} onclick={() => setSetting({ achievementSeconds: l })}>{fmtLength(l, t)}</button>
+                {/each}
+              </div>
+              <Slider width="100%" min={5} max={300} step={5} value={s.achievementSeconds} format={(v) => fmtLength(v, t)} onchange={(v) => setSetting({ achievementSeconds: v })} />
+            </Row>
+            <Row label={t('achievementAfter')} disabled={!s.achievementClips}>
+              <Slider min={0} max={15} step={1} value={s.achievementAfterSeconds} format={(v) => v + ' ' + t('seconds')} onchange={(v) => setSetting({ achievementAfterSeconds: v })} />
+            </Row>
+          </div>
+          {#if app.status?.steamMissing}<p class="lead">{t('achievementSteamMissing')}</p>{/if}
         {:else if section === 'screenshots'}
           <h2>{t('sScreenshots')}</h2>
           <div class="card">
@@ -305,6 +355,8 @@
           </div>
         {:else if section === 'appearance'}
           <h2>{t('sAppearance')}</h2>
+          <ThemePicker />
+          <h3 class="sub">{t('classicThemes')}</h3>
           <div class="themes">
             {#each themes as th, i}
               <button class="theme" class:on={s.theme === th.id} style="--d:{i * 40}ms" onclick={() => setSetting({ theme: th.id })}>
@@ -438,6 +490,7 @@
   @keyframes grow { from { transform: scaleX(0); } }
   .ustats { display: flex; gap: 12px; margin-top: 10px; font-size: 13px; align-items: baseline; }
   .grow { flex: 1; }
+  .sub { margin: 18px 0 10px; font-size: 14px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.6px; }
   .themes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
   .theme {
     padding: 8px; border-radius: 14px; background: var(--surface); border: 1px solid var(--border); text-align: left;
@@ -463,6 +516,9 @@
   .pos span { width: 16px; height: 8px; border-radius: 3px; background: var(--text-3); transition: background 200ms, transform 250ms var(--spring); }
   .pos:hover { background: var(--hover); }
   .pos.on span { background: var(--accent); transform: scale(1.2); }
+  .posgrid.two { grid-template-columns: repeat(2, 42px); }
+  .pos span.rdot { width: 9px; height: 9px; border-radius: 50%; }
+  .pos.on span.rdot { background: #ff2d4a; }
   .about { display: flex; align-items: center; gap: 16px; padding: 18px; }
   .about img { filter: drop-shadow(0 8px 18px rgb(0 0 0 / 0.3)); }
   .aname { font-size: 20px; font-weight: 800; }

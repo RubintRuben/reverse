@@ -55,6 +55,8 @@ pub struct Session {
     pub id: u64,
     /// Set for a game-window recording.
     pub window: Option<WindowInfo>,
+    /// Number of files in the segment ring.
+    pub wrap: u32,
 }
 
 struct Pipe {
@@ -224,6 +226,7 @@ impl Recorder {
                 started: Instant::now(),
                 id,
                 window: None,
+                wrap: wrap_segments(s),
             },
         });
         self.cfg = Some(Config { settings: s.clone(), encoder: encoder.to_string(), root: buffer_root.to_path_buf() });
@@ -279,6 +282,7 @@ impl Recorder {
                 started: Instant::now(),
                 id,
                 window: Some(w.clone()),
+                wrap: wrap_segments(&s),
             },
         });
         self.last_game = Some(w.clone());
@@ -316,8 +320,13 @@ fn spawn_pipeline(
         // video's setpts below, so audio and video line up by construction.
         cmd.args(["-f", "f32le", "-ar", "48000", "-ac", "4", "-i", "pipe:0"]);
     }
+    // Let Windows deliver every refresh (a 60 fps cap on a 144 Hz screen yields
+    // only every 3rd refresh = 48 fps, which then stutters). Frames keep their
+    // own capture timestamps; the first frame anchors them to the wall clock so
+    // they line up with the audio, and `fps` picks evenly spaced frames.
+    let cap = (fps * 2).max(240);
     let mut graph = format!(
-        "{source}:max_framerate={fps}:capture_cursor={}:display_border=0:width={out_w}:height={out_h}:resize_mode=scale_aspect,setpts=(RTCTIME-{epoch_us})/(TB*1000000)",
+        "{source}:max_framerate={cap}:capture_cursor={}:display_border=0:width={out_w}:height={out_h}:resize_mode=scale_aspect,setpts='if(eq(N,0),st(0,RTCTIME-PTS*TB*1000000));(ld(0)+PTS*TB*1000000-{epoch_us})/(TB*1000000)'",
         s.capture_cursor as u8,
     );
     if s.constant_fps {
@@ -325,19 +334,24 @@ fn spawn_pipeline(
     }
     graph.push_str(encoder::capture_filter_suffix(encoder));
     graph.push_str("[v]");
+    cmd.args(["-filter_complex", &graph]);
     let mut maps = vec!["-map".to_string(), "[v]".to_string()];
     if has_audio {
-        if s.separate_tracks {
-            graph.push_str(";[0:a]asplit=3[x][y][z];[x]pan=stereo|c0=c0+c2|c1=c1+c3[a0];[y]pan=stereo|c0=c0|c1=c1[a1];[z]pan=stereo|c0=c2|c1=c3[a2]");
+        // The audio gets a filter graph of its own. In one shared graph ffmpeg
+        // only runs the graph when audio arrives, so the screen capture was
+        // polled ~15 times a second and the rest of the 60 fps were repeats
+        // (measured: 14 new images/s shared vs 59/s split).
+        let audio = if s.separate_tracks {
             for t in ["[a0]", "[a1]", "[a2]"] {
                 maps.extend(["-map".to_string(), t.to_string()]);
             }
+            "[0:a]asplit=3[x][y][z];[x]pan=stereo|c0=c0+c2|c1=c1+c3[a0];[y]pan=stereo|c0=c0|c1=c1[a1];[z]pan=stereo|c0=c2|c1=c3[a2]"
         } else {
-            graph.push_str(";[0:a]pan=stereo|c0=c0+c2|c1=c1+c3[a0]");
             maps.extend(["-map".to_string(), "[a0]".to_string()]);
-        }
+            "[0:a]pan=stereo|c0=c0+c2|c1=c1+c3[a0]"
+        };
+        cmd.args(["-filter_complex", audio]);
     }
-    cmd.args(["-filter_complex", &graph]);
     cmd.args(&maps);
     cmd.args(encoder::video_args(&VideoParams {
         encoder,
@@ -382,13 +396,13 @@ fn spawn_pipeline(
     Ok(child)
 }
 
-struct Segment {
-    file: String,
-    start: f64,
-    end: f64,
+pub(crate) struct Segment {
+    pub file: String,
+    pub start: f64,
+    pub end: f64,
 }
 
-fn read_list(dir: &Path) -> Vec<Segment> {
+pub(crate) fn read_list(dir: &Path) -> Vec<Segment> {
     let Ok(text) = std::fs::read_to_string(dir.join("list.csv")) else { return vec![] };
     text.lines()
         .filter_map(|l| {
@@ -401,48 +415,113 @@ fn read_list(dir: &Path) -> Vec<Segment> {
         .collect()
 }
 
-/// Picks the segments for a clip of `seconds` ending at the key press.
-/// The clip starts on the first keyframe at/after `press - seconds` and is
-/// cut to exactly `seconds`, so it ends at most SEG after the press.
-/// Waits (briefly) until that much has been recorded.
-fn pick(session: &Session, press_us: i64, seconds: f64, max_wait: Duration) -> Result<(Vec<Segment>, f64), String> {
+/// The segment(s) still being written after the last finished one.
+pub(crate) fn in_progress(session: &Session, list: &[Segment]) -> Vec<String> {
+    let Some(last) = list.last() else { return vec![] };
+    let idx: u32 = last.file.trim_start_matches('s').trim_end_matches(".ts").parse().unwrap_or(0);
+    let mtime = |f: &str| std::fs::metadata(session.dir.join(f)).and_then(|m| m.modified()).ok();
+    let Some(last_m) = mtime(&last.file) else { return vec![] };
+    let mut out = Vec::new();
+    for k in 1..=2 {
+        let f = format!("s{:05}.ts", (idx + k) % session.wrap.max(1));
+        // A file left over from the previous lap of the ring is older.
+        match mtime(&f) {
+            Some(m) if m >= last_m => out.push(f),
+            _ => break,
+        }
+    }
+    out
+}
+
+/// What a clip is made of: buffer segments (file, start time) and its length.
+pub struct ClipPlan {
+    pub files: Vec<(String, f64)>,
+    pub start: f64,
+    pub duration: f64,
+}
+
+/// Picks the files for a clip of `seconds` that ends exactly at the key press.
+/// The clip starts on the last keyframe at/before `press - seconds` (so it is
+/// never shorter than asked, and at most SEG longer).
+pub fn plan_clip(session: &Session, press_us: i64, seconds: f64) -> Result<ClipPlan, String> {
     let t_press = (press_us - session.epoch_us) as f64 / 1e6;
     let from = t_press - seconds;
-    let deadline = Instant::now() + max_wait;
-    loop {
-        let list = read_list(&session.dir);
-        let timed_out = Instant::now() > deadline;
-        if let Some(last) = list.last() {
-            let first = list.iter().position(|s| s.start >= from - 0.02).unwrap_or(list.len().saturating_sub(1));
-            let start = list[first].start;
-            let want_end = (start + seconds).min(t_press + SEG + 0.02).max(start + 0.1);
-            if last.end >= want_end - 0.02 || timed_out {
-                if last.end < t_press - 2.0 {
-                    return Err("stale".into()); // this recording stopped producing frames
-                }
-                let segs: Vec<Segment> = list.into_iter().skip(first).filter(|s| s.start < want_end).collect();
-                let end = want_end.min(segs.last().map(|s| s.end).unwrap_or(want_end));
-                return Ok((segs, (end - start).max(0.1)));
-            }
-        } else if timed_out {
-            return Err("The replay buffer is still empty – try again in a moment.".into());
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    // Give the encoder and muxer a moment to flush the frames up to the press.
+    let settle = Duration::from_millis(280);
+    let since = Duration::from_micros((now_us() - press_us).max(0) as u64);
+    if since < settle {
+        std::thread::sleep(settle - since);
     }
+    let list = read_list(&session.dir);
+    let Some(last) = list.last() else {
+        return Err("The replay buffer is still empty – try again in a moment.".into());
+    };
+    if last.end < t_press - 3.0 {
+        return Err("stale".into()); // this recording stopped producing frames
+    }
+    let first = list.iter().rposition(|s| s.start <= from + 0.02).unwrap_or(0);
+    let start = list[first].start;
+    let mut files: Vec<(String, f64)> = list[first..].iter().filter(|s| s.start < t_press).map(|s| (s.file.clone(), s.start)).collect();
+    if last.end < t_press {
+        let mut t = last.end;
+        for f in in_progress(session, &list) {
+            files.push((f, t));
+            t += SEG;
+        }
+    }
+    if files.is_empty() {
+        return Err("Nothing recorded for that moment yet.".into());
+    }
+    Ok(ClipPlan { files, start, duration: (t_press - start).max(0.1) })
+}
+
+/// A thumbnail for the clip, taken straight from the buffer (no need to wait
+/// for the clip file), at the same spot the library would pick.
+pub fn clip_thumb(session: &Session, plan: &ClipPlan, dst: &Path) -> bool {
+    if let Some(d) = dst.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let at = plan.start + if plan.duration > 2.0 { (plan.duration * 0.35).min(8.0) } else { 0.0 };
+    let (file, seg_start) = plan.files.iter().rev().find(|(_, s)| *s <= at).unwrap_or(&plan.files[0]);
+    win::ffmpeg()
+        .args(["-loglevel", "error", "-y", "-ss", &format!("{:.2}", (at - seg_start).max(0.0)), "-i"])
+        .arg(session.dir.join(file))
+        .args(["-frames:v", "1", "-vf", "scale=480:-2:flags=bilinear", "-q:v", "4"])
+        .arg(dst)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Stitch the buffered segments before `press_us` into an MP4.
 pub fn save_clip(session: &Session, press_us: i64, seconds: u32, crop: Option<Rect>, out: &Path) -> Result<f64, String> {
-    let (chosen, duration) = pick(session, press_us, seconds as f64, Duration::from_millis(2500))?;
-    if chosen.is_empty() {
-        return Err("Nothing recorded for that moment yet.".into());
-    }
-    // MPEG-TS is made to be concatenated byte-for-byte, and the segments share
-    // one continuous clock, so we simply stream the files into ffmpeg. This is
-    // ~8x faster than the concat demuxer and never drops boundary frames.
-    let files: Vec<PathBuf> = chosen.iter().map(|s| session.dir.join(&s.file)).collect();
+    let plan = plan_clip(session, press_us, seconds as f64)?;
+    write_clip(session, &plan, crop, out)?;
+    Ok(plan.duration)
+}
+
+/// Writes a planned clip. Without a crop nothing is re-encoded: the segments
+/// are copied into the MP4 as they are, so the time it takes is just the time
+/// to write the file.
+pub fn write_clip(session: &Session, plan: &ClipPlan, crop: Option<Rect>, out: &Path) -> Result<(), String> {
+    let duration = plan.duration;
+    // MPEG-TS is made to be concatenated byte-for-byte and the segments share
+    // one continuous clock, so ffmpeg reads them back to back with the concat
+    // protocol, straight from disk. (Feeding them through a pipe instead is
+    // ~20x slower on Windows: a 5 minute clip took over a minute.)
+    let names: Vec<&str> = plan.files.iter().map(|(f, _)| f.as_str()).collect();
+    let joined = names.join("|");
+    let direct = joined.len() < 24_000; // stay well inside the command-line limit
     let mut cmd = win::ffmpeg();
-    cmd.args(["-loglevel", "error", "-f", "mpegts", "-i", "pipe:0"]);
+    cmd.current_dir(&session.dir);
+    cmd.args(["-loglevel", "error", "-y"]);
+    if direct {
+        cmd.args(["-i", &format!("concat:{joined}")]);
+    } else {
+        cmd.args(["-f", "mpegts", "-i", "pipe:0"]);
+    }
     cmd.args(["-map", "0", "-t", &format!("{duration:.3}")]);
     match crop {
         Some(r) => {
@@ -461,28 +540,37 @@ pub fn save_clip(session: &Session, press_us: i64, seconds: u32, crop: Option<Re
             cmd.args(["-c", "copy"]);
         }
     }
-    cmd.args(encoder::mp4_args(&session.encoder));
+    // No +faststart: it rewrites the whole file a second time.
+    cmd.args(encoder::mp4_tag_args(&session.encoder));
     cmd.arg(out);
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    cmd.stdin(if direct { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     win::attach_to_job(&child);
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let feeder = std::thread::spawn(move || {
-        for f in files {
-            if let Ok(mut file) = std::fs::File::open(&f) {
-                if std::io::copy(&mut file, &mut stdin).is_err() {
-                    break; // ffmpeg stopped reading (reached -t)
+    let feeder = if direct {
+        None
+    } else {
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let files: Vec<PathBuf> = names.iter().map(|f| session.dir.join(f)).collect();
+        Some(std::thread::spawn(move || {
+            for f in files {
+                if let Ok(mut file) = std::fs::File::open(&f) {
+                    if std::io::copy(&mut file, &mut stdin).is_err() {
+                        break; // ffmpeg stopped reading (reached -t)
+                    }
                 }
             }
-        }
-    });
+        }))
+    };
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let _ = feeder.join();
+    if let Some(f) = feeder {
+        let _ = f.join();
+    }
     if !output.status.success() {
         let _ = std::fs::remove_file(out);
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Saving failed: {}", err.lines().last().unwrap_or("unknown error")));
     }
-    Ok(duration)
+    Ok(())
 }
 
 /// The frame shown at `press_us` in a recording (used for screenshots of a

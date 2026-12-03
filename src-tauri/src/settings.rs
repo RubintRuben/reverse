@@ -49,11 +49,29 @@ pub struct Settings {
     // Hotkeys
     pub hotkey_clip: String,
     pub hotkey_screenshot: String,
+    pub hotkey_record: String,
+
+    // Screen recorder
+    pub record_indicator: bool,
+    pub record_indicator_position: String, // top-left | top-right | bottom-left | bottom-right
+
+    // Steam achievements
+    pub achievement_clips: bool,
+    pub achievement_seconds: u32,       // clip length
+    pub achievement_after_seconds: u32, // keep recording this long after the unlock
+
+    // Custom / animated themes
+    pub custom_themes: Vec<CustomTheme>,
+    pub background_volume: f32,
+    pub background_muted: bool,
+    pub background_dim: f32,
+    pub background_fx: bool, // UI reacts to the wallpaper (light, click effects)
 
     // Screenshots
     pub screenshot_format: String, // png | jpg | webp
     pub screenshot_quality: u8,
     pub screenshot_clipboard: bool,
+    pub clip_clipboard: bool, // copy each new clip (as a file) to the clipboard
 
     // Storage
     pub library_dir: String,
@@ -68,6 +86,22 @@ pub struct Settings {
 
     // Advanced
     pub high_priority: bool,
+}
+
+/// A user theme: an image, a video (optionally with sound) or a Wallpaper
+/// Engine wallpaper as the app background, plus the UI palette on top of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomTheme {
+    pub id: String,
+    pub name: String,
+    pub kind: String,   // image | video | web | scene
+    pub source: String, // file path, or a Wallpaper Engine project folder
+    pub base: String,   // dark | light: the UI palette
+    pub accent: String,
+    pub workshop_id: String,
+    pub file: String,    // entry file inside a Wallpaper Engine folder (web / video)
+    pub preview: String, // preview image path, for the theme card
 }
 
 impl Default for Settings {
@@ -111,10 +145,25 @@ impl Default for Settings {
 
             hotkey_clip: "F8".into(),
             hotkey_screenshot: "F7".into(),
+            hotkey_record: "F9".into(),
+
+            record_indicator: true,
+            record_indicator_position: "top-left".into(),
+
+            achievement_clips: true,
+            achievement_seconds: 20,
+            achievement_after_seconds: 3,
+
+            custom_themes: Vec::new(),
+            background_volume: 0.4,
+            background_muted: true,
+            background_dim: 0.35,
+            background_fx: true,
 
             screenshot_format: "png".into(),
             screenshot_quality: 92,
             screenshot_clipboard: true,
+            clip_clipboard: false,
 
             library_dir: String::new(),
             buffer_dir: String::new(),
@@ -131,11 +180,29 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Loads the settings, keeping every value that is still valid. A value
+    /// of the wrong type (e.g. after an option changed shape in an update) only
+    /// resets that one option, never the whole file.
     pub fn load(path: &Path) -> Self {
-        let mut s: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let text = std::fs::read_to_string(path).or_else(|_| std::fs::read_to_string(path.with_extension("json.bak")));
+        let mut s = match text.ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            Some(serde_json::Value::Object(file)) => {
+                let mut merged = serde_json::to_value(Settings::default()).unwrap_or_default();
+                for (k, v) in file {
+                    if let Some(obj) = merged.as_object_mut() {
+                        let old = obj.insert(k.clone(), v);
+                        if serde_json::from_value::<Settings>(serde_json::Value::Object(obj.clone())).is_err() {
+                            match old {
+                                Some(o) => obj.insert(k, o),
+                                None => obj.remove(&k),
+                            };
+                        }
+                    }
+                }
+                serde_json::from_value(merged).unwrap_or_default()
+            }
+            _ => Settings::default(),
+        };
         s.sanitize();
         s
     }
@@ -147,6 +214,10 @@ impl Settings {
         // Write to a temp file and rename so a crash never leaves a half-written file.
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
+        // Keep the previous version as a backup.
+        if path.exists() {
+            let _ = std::fs::copy(path, path.with_extension("json.bak"));
+        }
         std::fs::rename(tmp, path)
     }
 
@@ -160,6 +231,16 @@ impl Settings {
         self.system_volume = self.system_volume.clamp(0.0, 2.0);
         self.mic_volume = self.mic_volume.clamp(0.0, 3.0);
         self.sound_volume = self.sound_volume.clamp(0.0, 1.0);
+        self.achievement_seconds = self.achievement_seconds.clamp(5, 300);
+        self.achievement_after_seconds = self.achievement_after_seconds.clamp(0, 15);
+        self.background_volume = self.background_volume.clamp(0.0, 1.0);
+        self.background_dim = self.background_dim.clamp(0.0, 0.9);
+        for t in &mut self.custom_themes {
+            // Long names would stretch the theme cards (the UI caps input at 40 too).
+            if t.name.chars().count() > 40 {
+                t.name = t.name.chars().take(40).collect::<String>().trim_end().to_string();
+            }
+        }
     }
 
     pub fn library_path(&self) -> PathBuf {

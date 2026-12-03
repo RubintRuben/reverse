@@ -1,0 +1,263 @@
+/* ============================================================
+   Minecraft theme. With Minecraft installed (html[data-mc='on']) every
+   control is drawn with the game's own GUI sprites (nine-sliced exactly
+   like the game does, at GUI scale 2) and the game's bitmap font; without
+   it, a CSS approximation of the same look is used.
+   Sprite URLs come from src/lib/minecraft.js (--mc-*).
+   ============================================================ */
+
+[data-theme='wp-minecraft'] {
+  --bg: rgb(0 0 0 / 0.2);
+  --bg-2: rgb(16 16 16 / 0.72);
+  --surface: rgb(0 0 0 / 0.55);
+  --surface-2: rgb(40 40 40 / 0.72);
+  --surface-3: rgb(70 70 70 / 0.8);
+  --border: rgb(0 0 0 / 0.9);
+  --border-2: rgb(160 160 160 / 0.6);
+  --text: #ffffff;
+  --text-2: #c6c6c6;
+  --text-3: #a0a0a0;
+  --accent: #80ff20;
+  --accent-2: #ffff55;
+  --on-accent: #1c3a05;
+  --danger: #ff5555;
+  --success: #55ff55;
+  --warning: #ffaa00;
+  --glow: 128, 255, 32;
+  --glass: rgb(0 0 0 / 0.66);
+  --scrim: rgb(0 0 0 / 0.6);
+  --hover: rgb(255 255 255 / 0.08);
+  --press: rgb(255 255 255 / 0.14);
+  --grad: linear-gradient(#80ff20, #55c010);
+  --mc-shadow: 2px 2px 0 #3f3f3f;
+  --mc-bevel: inset 2px 2px 0 rgb(255 255 255 / 0.32), inset -2px -2px 0 rgb(0 0 0 / 0.45);
+  color-scheme: dark;
+}
+
+/* ---------- shape + type ---------- */
+html[data-theme='wp-minecraft'] .shell * { border-radius: 0 !important; }
+html[data-theme='wp-minecraft'] img,
+html[data-theme='wp-minecraft'] [style*='--mc'] { image-rendering: pixelated; }
+html[data-theme='wp-minecraft'][data-mc='on'] {
+  font-family: 'Minecraft Local', 'Segoe UI', sans-serif;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .shell :is(button, input, select, textarea, .kbd, span, div, p, h1, h2, h3, label, a) {
+  font-family: 'Minecraft Local', 'Segoe UI', sans-serif;
+  font-weight: 400 !important;
+  letter-spacing: 0 !important;
+}
+/* The font is 8 px high: 16 px is GUI scale 2, pixel-exact. */
+html[data-theme='wp-minecraft'][data-mc='on'] .shell { font-size: 16px; line-height: 18px; }
+html[data-theme='wp-minecraft'][data-mc='on'] .shell :is(h1) { font-size: 32px !important; line-height: 36px; }
+html[data-theme='wp-minecraft'][data-mc='on'] .shell :is(h2, h3) { font-size: 24px !important; line-height: 28px; }
+html[data-theme='wp-minecraft'][data-mc='on'] .shell :is(button, input, .btn, .kbd, .meta, .small, .count, .note, .hint, .faint, .muted, .val, .chip, label, p, span) {
+  font-size: 16px !important;
+}
+html[data-theme='wp-minecraft'] .shell :is(h1, h2, h3, button, .btn, .nav, .tname, .aname, .head) { text-shadow: var(--mc-shadow); }
+html[data-theme='wp-minecraft'] .grad-text { background: none; color: #ffff55; -webkit-background-clip: border-box; background-clip: border-box; text-shadow: 2px 2px 0 #3f3f15; }
+
+/* ---------- surfaces ---------- */
+html[data-theme='wp-minecraft'] .body { background: transparent; }
+html[data-theme='wp-minecraft'] aside {
+  background: rgb(0 0 0 / 0.55);
+  border-right: 2px solid #000;
+  box-shadow: inset -2px 0 0 rgb(255 255 255 / 0.12);
+  backdrop-filter: blur(6px);
+}
+html[data-theme='wp-minecraft'][data-mc='on'] aside {
+  background: linear-gradient(rgb(0 0 0 / 0.45), rgb(0 0 0 / 0.45)), var(--mc-menu-bg) 0 0 / 32px 32px;
+  image-rendering: pixelated;
+}
+html[data-theme='wp-minecraft'] :is(.settings .card, .lib .top, .status, .viewer .panel) {
+  background: rgb(0 0 0 / 0.5);
+  border: 2px solid #000 !important;
+  box-shadow: inset 2px 2px 0 rgb(255 255 255 / 0.1) !important;
+  backdrop-filter: blur(4px);
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.settings .card, .viewer .panel) {
+  background: linear-gradient(rgb(0 0 0 / 0.3), rgb(0 0 0 / 0.3)), var(--mc-list-bg) 0 0 / 32px 32px;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .settings h2 {
+  padding-bottom: 10px;
+  background: var(--mc-header-sep) 0 100% / 64px 4px repeat-x;
+}
+
+/* Tooltips, menus, dialogs and toasts use the classic tooltip frame. */
+html[data-theme='wp-minecraft'] :is(.menu, .dlg, .toast, .tip, .options, .popup) {
+  background: rgb(16 0 16 / 0.94) !important;
+  border: 2px solid transparent !important;
+  border-image: linear-gradient(rgb(80 0 255 / 0.62), rgb(40 0 127 / 0.62)) 1 !important;
+  outline: 2px solid rgb(16 0 16 / 0.94);
+  box-shadow: 0 8px 0 rgb(0 0 0 / 0.35) !important;
+  backdrop-filter: none !important;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.menu, .dlg, .toast, .tip, .options, .popup) {
+  background: transparent !important;
+  border: 18px solid transparent !important;
+  border-image: var(--mc-tooltip-bg) 9 fill / 18px / 0 stretch !important;
+  outline: none;
+  position: relative;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.menu, .dlg, .toast)::after {
+  content: ''; position: absolute; inset: -18px; pointer-events: none;
+  border: 20px solid transparent;
+  border-image: var(--mc-tooltip-frame) 10 / 20px stretch;
+  image-rendering: pixelated;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.menu, .dlg, .toast) { padding: 0 !important; }
+
+/* ---------- buttons ---------- */
+html[data-theme='wp-minecraft'] :is(.btn, .chip, .hk, .trigger, .acc, .theme, .pp, .act, .rec, .seg button, nav button, .nav) {
+  color: #fff;
+  background: #6f6f6f;
+  border: 2px solid #000 !important;
+  box-shadow: var(--mc-bevel) !important;
+  transition: none !important;
+  transform: none !important;
+}
+html[data-theme='wp-minecraft'] :is(.btn, .chip, .hk, .trigger, nav button, .nav):hover {
+  background: #7e86c6;
+  border-color: #fff !important;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.btn, .chip, .hk, .trigger, .pp, .act, .rec, nav button, .nav) {
+  background: transparent !important;
+  border: 6px solid transparent !important;
+  border-image: var(--mc-button) 3 fill / 6px / 0 round !important;
+  box-shadow: none !important;
+  image-rendering: pixelated;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.btn, .chip, .hk, .trigger, .pp, .act, .rec, nav button, .nav):hover,
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.btn, .chip, .hk, .trigger, .pp, .act, .rec, nav button, .nav):focus-visible {
+  border-image-source: var(--mc-button-hover) !important;
+  outline: none;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.btn, .chip, .trigger):disabled {
+  border-image-source: var(--mc-button-disabled) !important;
+  color: #a0a0a0 !important;
+  text-shadow: none !important;
+  opacity: 1;
+}
+html[data-theme='wp-minecraft'] :is(.btn, .chip, .trigger, nav button, .nav) { padding-left: 8px; padding-right: 8px; }
+html[data-theme='wp-minecraft'] .btn { height: 40px; }
+html[data-theme='wp-minecraft'] .btn.sm { height: 34px; }
+html[data-theme='wp-minecraft'] .btn.icon { width: 40px; }
+html[data-theme='wp-minecraft'] .btn.icon.sm { width: 34px; }
+html[data-theme='wp-minecraft'] .nav, html[data-theme='wp-minecraft'] nav button { height: 40px; }
+/* Selected / primary: the game's yellow "focused" text. */
+html[data-theme='wp-minecraft'] :is(.btn.primary, .chip.on, .nav.active, nav button.active, .seg button.active, button.active) {
+  color: #ffff55 !important;
+  text-shadow: 2px 2px 0 #3f3f15 !important;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] :is(.chip.on, .nav.active, nav button.active, .seg button.active) {
+  border-image-source: var(--mc-button-hover) !important;
+}
+html[data-theme='wp-minecraft'] .btn.primary { background: #6f6f6f; }
+html[data-theme='wp-minecraft'] .btn.danger, html[data-theme='wp-minecraft'] .btn.danger.solid { color: #ff5555 !important; text-shadow: 2px 2px 0 #3f1515 !important; }
+html[data-theme='wp-minecraft'] .nav.active::before { display: none; }
+html[data-theme='wp-minecraft'] :is(.nav, nav button) svg,
+html[data-theme='wp-minecraft'] .btn svg { filter: drop-shadow(2px 2px 0 #3f3f3f); }
+
+/* Segmented control → a row of buttons. */
+html[data-theme='wp-minecraft'] .seg { background: transparent !important; border: 0 !important; gap: 4px; box-shadow: none !important; }
+html[data-theme='wp-minecraft'] .seg .pill, html[data-theme='wp-minecraft'] .seg .ind { display: none !important; }
+html[data-theme='wp-minecraft'][data-mc='on'] .seg button {
+  border: 6px solid transparent !important;
+  border-image: var(--mc-button) 3 fill / 6px / 0 round !important;
+  background: transparent !important;
+  min-height: 34px;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .seg button:hover { border-image-source: var(--mc-button-hover) !important; }
+
+/* ---------- toggles → the game's checkbox ---------- */
+html[data-theme='wp-minecraft'] .toggle {
+  width: 30px !important; height: 30px !important;
+  background: #000 !important; border: 2px solid #a0a0a0 !important; box-shadow: none !important;
+}
+html[data-theme='wp-minecraft'] .toggle .knob { display: none; }
+html[data-theme='wp-minecraft'] .toggle.on::after {
+  content: ''; position: absolute; left: 7px; top: 2px; width: 8px; height: 16px;
+  border: solid #fff; border-width: 0 4px 4px 0; transform: rotate(40deg);
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .toggle {
+  width: 40px !important; height: 40px !important;
+  background: var(--mc-checkbox) 0 0 / 100% 100% no-repeat !important;
+  border: 0 !important;
+  image-rendering: pixelated;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .toggle.on { background-image: var(--mc-checkbox-on) !important; }
+html[data-theme='wp-minecraft'][data-mc='on'] .toggle.on::after { display: none; }
+
+/* ---------- sliders → slider track + handle sprites ---------- */
+html[data-theme='wp-minecraft'] .slider input[type='range'] {
+  height: 40px; background: #000 !important; border: 2px solid #a0a0a0; box-shadow: none;
+}
+html[data-theme='wp-minecraft'] .slider input[type='range']::-webkit-slider-thumb {
+  width: 16px; height: 40px; border: 0; border-radius: 0; box-shadow: var(--mc-bevel); background: #8b8b8b; transform: none !important;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .slider input[type='range'] {
+  background: transparent !important;
+  border: 2px solid transparent;
+  border-image: var(--mc-slider) 1 fill / 2px / 0 round;
+  image-rendering: pixelated;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .slider input[type='range']:hover { border-image-source: var(--mc-slider-hover); }
+html[data-theme='wp-minecraft'][data-mc='on'] .slider input[type='range']::-webkit-slider-thumb {
+  background: var(--mc-handle) 0 0 / 100% 100% no-repeat; box-shadow: none; image-rendering: pixelated;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .slider input[type='range']:hover::-webkit-slider-thumb { background-image: var(--mc-handle-hover); }
+
+/* ---------- text fields ---------- */
+html[data-theme='wp-minecraft'] .input,
+html[data-theme='wp-minecraft'] .shell input[type='text'],
+html[data-theme='wp-minecraft'] .shell input:not([type]) {
+  background: #000 !important;
+  border: 2px solid #a0a0a0 !important;
+  box-shadow: none !important;
+  color: #e0e0e0;
+  height: 40px;
+}
+html[data-theme='wp-minecraft'] .input:focus,
+html[data-theme='wp-minecraft'] .shell input[type='text']:focus { border-color: #fff !important; }
+html[data-theme='wp-minecraft'] .shell input::placeholder { color: #707070; }
+html[data-theme='wp-minecraft'] .shell input { caret-color: #e0e0e0; }
+
+/* ---------- misc ---------- */
+html[data-theme='wp-minecraft'] .kbd {
+  background: #8b8b8b; color: #3f3f3f; border: 2px solid; border-color: #373737 #fff #fff #373737; text-shadow: none; height: 26px;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] .kbd {
+  background: transparent; border: 2px solid transparent; border-image: var(--mc-slot) 1 fill / 2px stretch; color: #fff; text-shadow: var(--mc-shadow);
+}
+html[data-theme='wp-minecraft'] .ubar { background: #000 !important; border: 2px solid #000; height: 12px; }
+html[data-theme='wp-minecraft'] .ubar span { background: linear-gradient(#80ff20 0 50%, #55c010 50%) !important; animation: none; }
+html[data-theme='wp-minecraft'] .lib .card { border: 2px solid #000 !important; box-shadow: 0 4px 0 rgb(0 0 0 / 0.45) !important; background: rgb(0 0 0 / 0.55); }
+html[data-theme='wp-minecraft'] .lib .card:hover { outline: 2px solid #fff; outline-offset: -2px; transform: none; }
+html[data-theme='wp-minecraft'] .lib .card.sel { outline: 2px solid #ffff55; outline-offset: -2px; }
+html[data-theme='wp-minecraft'] .acc { width: 28px; height: 28px; }
+html[data-theme='wp-minecraft'] .acc.on { outline: 2px solid #fff; outline-offset: 2px; }
+html[data-theme='wp-minecraft'] header.bar { background: rgb(0 0 0 / 0.4); border-bottom: 2px solid #000; }
+html[data-theme='wp-minecraft'] :focus-visible { outline: 2px solid #fff; outline-offset: 0; }
+
+html[data-theme='wp-minecraft'] ::-webkit-scrollbar { width: 12px; }
+html[data-theme='wp-minecraft'] ::-webkit-scrollbar-track { background: rgb(0 0 0 / 0.5); }
+html[data-theme='wp-minecraft'] ::-webkit-scrollbar-thumb {
+  background: #c0c0c0; border: 0; border-radius: 0; box-shadow: inset -2px -2px 0 #808080;
+}
+html[data-theme='wp-minecraft'][data-mc='on'] ::-webkit-scrollbar-thumb {
+  background: var(--mc-scroller) 0 0 / 100% 100%; box-shadow: none; image-rendering: pixelated;
+}
+
+/* The game's menu fade instead of springy motion. */
+html[data-theme='wp-minecraft'] .page { animation: none; }
+
+/* The pixel font is wider: give the side panels room, keep labels on one line. */
+html[data-theme='wp-minecraft'][data-mc='on'] aside { width: 250px; }
+html[data-theme='wp-minecraft'][data-mc='on'] .settings nav { width: 262px; }
+html[data-theme='wp-minecraft'] :is(.nav, nav button, .btn) { white-space: nowrap; }
+html[data-theme='wp-minecraft'] :is(.nav, nav button) { overflow: hidden; text-overflow: ellipsis; }
+html[data-theme='wp-minecraft'][data-mc='on'] .settings nav button { justify-content: flex-start; }
+html[data-theme='wp-minecraft'] header.bar .brand { color: #fff; text-shadow: var(--mc-shadow); }
+html[data-theme='wp-minecraft'] header.bar .ctl button { border-radius: 0; }
+html[data-theme='wp-minecraft'] header.bar .ctl button:hover { background: rgb(255 255 255 / 0.15); }
+html[data-theme='wp-minecraft'] header.bar .ctl .close:hover { background: #c0283f; }
+html[data-theme='wp-minecraft'][data-mc='on'] aside .meta { white-space: normal; }

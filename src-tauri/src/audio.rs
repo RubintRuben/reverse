@@ -243,7 +243,15 @@ unsafe fn run_capture(loopback: bool, id: &str, src: &Source, stop: &AtomicBool)
         en.GetDevice(&windows::core::HSTRING::from(id))?
     };
     let current_id = device_id(&device);
-    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+    // "What you hear" minus Reverse itself: our own sound effects must never
+    // end up in a clip (not even in the next one). Needs Windows 10 2004+;
+    // older systems fall back to the plain device loopback.
+    let excluded = if loopback && id.is_empty() { process_loopback_excluding_self().ok() } else { None };
+    let is_process_loopback = excluded.is_some();
+    let client: IAudioClient = match excluded {
+        Some(c) => c,
+        None => device.Activate(CLSCTX_ALL, None)?,
+    };
 
     let fmt = WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
@@ -263,7 +271,12 @@ unsafe fn run_capture(loopback: bool, id: &str, src: &Source, stop: &AtomicBool)
     if loopback {
         flags |= LOOPBACK;
     }
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt.Format, None)?;
+    if is_process_loopback {
+        // The virtual process-loopback device converts to any format itself.
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, LOOPBACK, 2_000_000, 0, &fmt.Format, None)?;
+    } else {
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt.Format, None)?;
+    }
     let capture: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
 
@@ -333,4 +346,62 @@ pub fn list_devices(capture: bool) -> Vec<AudioDevice> {
         })();
         r.unwrap_or_default()
     }
+}
+
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler)]
+struct ActivationDone(std::sync::mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationDone_Impl {
+    fn ActivateCompleted(&self, _op: windows::core::Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// PROPVARIANT holding a VT_BLOB (layout of the Win32 struct on x64).
+#[repr(C)]
+struct BlobVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    size: u32,
+    ptr: *const u8,
+}
+
+/// An audio client that captures everything played on the PC except the
+/// sounds of Reverse's own process tree.
+unsafe fn process_loopback_excluding_self() -> windows::core::Result<IAudioClient> {
+    use windows::core::Interface;
+    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: std::process::id(),
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    let blob = BlobVariant {
+        vt: 65, // VT_BLOB
+        r1: 0,
+        r2: 0,
+        r3: 0,
+        size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+        ptr: &params as *const _ as *const u8,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = ActivationDone(tx).into();
+    let op = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        &IAudioClient::IID,
+        Some(&blob as *const BlobVariant as *const windows::Win32::System::Com::StructuredStorage::PROPVARIANT),
+        &handler,
+    )?;
+    rx.recv_timeout(Duration::from_secs(5)).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let mut hr = windows::core::HRESULT(0);
+    let mut unk: Option<windows::core::IUnknown> = None;
+    op.GetActivateResult(&mut hr, &mut unk)?;
+    hr.ok()?;
+    unk.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?.cast()
 }

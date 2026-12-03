@@ -34,6 +34,8 @@ pub fn ensure(app: &AppHandle) -> Option<WebviewWindow> {
             let h = HWND(hwnd.0);
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
             SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize);
+            // Never show up in our own clips, recordings or screenshots.
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         }
     }
     let _ = w.set_ignore_cursor_events(true);
@@ -95,5 +97,57 @@ pub fn hide(app: &AppHandle) {
             }
         }
         let _ = w.set_ignore_cursor_events(true);
+    }
+}
+
+pub const INDICATOR: &str = "recind";
+const IW: f64 = 132.0;
+const IH: f64 = 40.0;
+
+/// The recording indicator: a red dot and a timer in a corner of the screen.
+/// Like the overlay it is click-through, never focused, and invisible to every
+/// capture (our own clips, screenshots, recordings, and also OBS/Discord).
+pub fn show_indicator(app: &AppHandle, monitor: Rect, position: &str, since_ms: i64) {
+    hide_indicator(app);
+    // The page sees its window label and asks for the start time itself.
+    let _ = since_ms;
+    let url = "overlay.html";
+    let Ok(w) = WebviewWindowBuilder::new(app, INDICATOR, WebviewUrl::App(url.into()))
+        .title("Reverse recording")
+        .inner_size(IW, IH)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .focusable(false)
+        .visible(false)
+        .build()
+    else {
+        return;
+    };
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let (pw, ph) = ((IW * scale) as i32, (IH * scale) as i32);
+    let m = (14.0 * scale) as i32;
+    let x = if position.ends_with("left") { monitor.x + m } else { monitor.x + monitor.w - pw - m };
+    let y = if position.starts_with("bottom") { monitor.y + monitor.h - ph - m * 4 } else { monitor.y + m };
+    let _ = w.set_position(PhysicalPosition::new(x, y));
+    let _ = w.set_ignore_cursor_events(true);
+    if let Ok(hwnd) = w.hwnd() {
+        unsafe {
+            let h = HWND(hwnd.0);
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_TRANSPARENT.0) as isize);
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+pub fn hide_indicator(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(INDICATOR) {
+        let _ = w.destroy();
     }
 }

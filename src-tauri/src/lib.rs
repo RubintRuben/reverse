@@ -1,13 +1,17 @@
+mod achievements;
 mod audio;
 mod capture;
 mod commands;
 mod encoder;
 mod export;
 mod library;
+mod minecraft;
 mod overlay;
 mod recorder;
+mod screenrec;
 mod settings;
 mod sound;
+mod wallpaper;
 mod win;
 
 use parking_lot::{Mutex, RwLock};
@@ -36,9 +40,21 @@ pub struct AppState {
     pub default_buffer_dir: PathBuf,
     /// Serialises recorder restarts.
     pub restart_lock: Mutex<()>,
+    /// The running screen recording (F9).
+    pub screen_rec: Mutex<Option<screenrec::ScreenRec>>,
+    /// True from the start of a screen recording until it is saved.
+    pub recording: AtomicBool,
+    /// A game is the foreground window (the UI pauses its live wallpaper).
+    pub game_in_front: AtomicBool,
 }
 
 impl AppState {
+    /// The capture pipeline runs while the replay buffer is on, and also
+    /// while a screen recording is in progress.
+    pub fn capture_wanted(&self) -> bool {
+        self.settings.read().buffer_enabled || self.recording.load(Ordering::SeqCst)
+    }
+
     pub fn buffer_root(&self) -> PathBuf {
         let s = self.settings.read();
         if s.buffer_dir.trim().is_empty() {
@@ -94,7 +110,7 @@ pub fn apply_recorder(app: &AppHandle) {
     let st = app.state::<AppState>();
     let _guard = st.restart_lock.lock();
     let s = st.settings.read().clone();
-    if !s.buffer_enabled {
+    if !st.capture_wanted() {
         st.recorder.lock().stop();
         emit_status(app);
         return;
@@ -128,8 +144,11 @@ pub fn apply_hotkeys(app: &AppHandle) {
     let mut errors = Vec::new();
     if !st.hotkeys_suspended.load(Ordering::Relaxed) {
         let s = st.settings.read().clone();
-        let binds: [(&str, String, fn(&AppHandle)); 2] =
-            [("clip", s.hotkey_clip.clone(), capture::clip_hotkey), ("screenshot", s.hotkey_screenshot.clone(), capture::shot_hotkey)];
+        let binds: [(&str, String, fn(&AppHandle)); 3] = [
+            ("clip", s.hotkey_clip.clone(), capture::clip_hotkey),
+            ("screenshot", s.hotkey_screenshot.clone(), capture::shot_hotkey),
+            ("record", s.hotkey_record.clone(), screenrec::toggle),
+        ];
         for (name, key, f) in binds {
             if key.trim().is_empty() {
                 continue;
@@ -177,8 +196,12 @@ pub fn apply_autostart(app: &AppHandle) {
 /// the game" works even after alt-tabbing. Returns true when anything changed.
 fn track_game(st: &AppState) -> bool {
     let want = st.settings.read().capture_target != "screen";
+    // Look at the windows before taking the recorder lock: window queries
+    // may need the UI thread, which may be waiting for that lock.
+    let fg = win::foreground_window();
+    let fg_game = win::looks_like_game(&fg);
+    let mut changed = st.game_in_front.swap(fg_game, Ordering::Relaxed) != fg_game;
     let mut r = st.recorder.lock();
-    let mut changed = false;
     if !want {
         if r.game_session().is_some() {
             r.stop_game();
@@ -191,8 +214,7 @@ fn track_game(st: &AppState) -> bool {
         r.game_retry_at = Some(Instant::now() + Duration::from_secs(5));
         changed = true;
     }
-    let fg = win::foreground_window();
-    let candidate = if win::looks_like_game(&fg) {
+    let candidate = if fg_game {
         Some(fg)
     } else {
         r.last_game.clone().filter(|g| win::window_alive(g.hwnd, g.pid))
@@ -242,7 +264,7 @@ fn spawn_watchdog(app: AppHandle) {
                 let display_changed = !monitors_sig.is_empty() && sig != monitors_sig;
                 monitors_sig = sig;
 
-                let enabled = st.settings.read().buffer_enabled;
+                let enabled = st.capture_wanted();
                 if !enabled {
                     continue;
                 }
@@ -282,15 +304,27 @@ fn spawn_watchdog(app: AppHandle) {
         .ok();
 }
 
+/// Saves a running screen recording before Reverse exits.
+pub fn finish_recording(app: &AppHandle) {
+    let rec = app.state::<AppState>().screen_rec.lock().take();
+    if let Some(rec) = rec {
+        overlay::hide_indicator(app);
+        if let Ok(r) = rec.finish() {
+            screenrec::add_to_library(&app.state::<AppState>(), &r);
+        }
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Reverse", true, None::<&str>)?;
     let clip = MenuItem::with_id(app, "clip", "Save clip", true, None::<&str>)?;
     let shot = MenuItem::with_id(app, "shot", "Take screenshot", true, None::<&str>)?;
+    let rec = MenuItem::with_id(app, "rec", "Start / stop screen recording", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Pause recording", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &sep, &clip, &shot, &toggle, &sep2, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &sep, &clip, &shot, &rec, &toggle, &sep2, &quit])?;
     app.manage(TrayItems { toggle });
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().unwrap())
@@ -301,6 +335,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_main(app),
             "clip" => capture::clip_hotkey(app),
             "shot" => capture::shot_hotkey(app),
+            "rec" => screenrec::toggle(app),
             "toggle" => {
                 let st = app.state::<AppState>();
                 {
@@ -313,6 +348,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 std::thread::spawn(move || apply_recorder(&app));
             }
             "quit" => {
+                finish_recording(app);
                 app.state::<AppState>().quitting.store(true, Ordering::Relaxed);
                 app.state::<AppState>().recorder.lock().stop();
                 app.exit(0);
@@ -339,6 +375,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("wp", |ctx, req, responder| {
+            let app = ctx.app_handle().clone();
+            std::thread::spawn(move || responder.respond(wallpaper::handle(&app, &req)));
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
             let cfg_dir = app.path().app_config_dir()?;
@@ -374,6 +414,9 @@ pub fn run() {
                 hotkeys_suspended: AtomicBool::new(false),
                 default_buffer_dir,
                 restart_lock: Mutex::new(()),
+                screen_rec: Mutex::new(None),
+                recording: AtomicBool::new(false),
+                game_in_front: AtomicBool::new(false),
             });
 
             {
@@ -395,6 +438,7 @@ pub fn run() {
                 *h.state::<AppState>().encoders.write() = Some(list);
                 apply_recorder(&h);
                 spawn_watchdog(h.clone());
+                achievements::spawn_watcher(h.clone());
             });
 
             if !start_hidden || !s.onboarded {
@@ -408,6 +452,7 @@ pub fn run() {
                     let app = window.app_handle();
                     let st = app.state::<AppState>();
                     if !st.settings.read().close_to_tray {
+                        finish_recording(app);
                         st.quitting.store(true, Ordering::Relaxed);
                         st.recorder.lock().stop();
                         app.exit(0);
@@ -440,6 +485,11 @@ pub fn run() {
             commands::prepare_update,
             commands::storage_info,
             commands::quit_app,
+            commands::toggle_recording,
+            wallpaper::wallpaper_env,
+            wallpaper::wallpaper_inspect,
+            wallpaper::wallpaper_open_workshop,
+            minecraft::minecraft_available,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Reverse");

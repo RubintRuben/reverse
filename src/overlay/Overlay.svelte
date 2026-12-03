@@ -84,6 +84,8 @@
   });
 
   function title(p) {
+    if (p.title === 'recSaved') return t('recSaved');
+    if (p.title === 'achievementClip') return `${t('achievementClip')}${p.achievement ? ': ' + p.achievement : ''}`;
     if (p.variant === 'clip') return t('clipSaved');
     if (p.variant === 'shot') return t('shotSaved');
     if (p.variant === 'saving') return t('saving');

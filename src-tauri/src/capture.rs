@@ -25,13 +25,15 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// The window "Game window" refers to: the background-recorded game if
-    /// there is one, otherwise whatever app was in the foreground.
+    /// The window "Game window" refers to: like Medal, the game being
+    /// recorded in the background (the last game you had open, even when it
+    /// is behind other windows), otherwise the foreground app if it is a
+    /// game. A browser or any other ordinary app is never "the game".
     fn game_window(&self) -> Option<WindowInfo> {
         if let Some(w) = self.game.as_ref().and_then(|g| g.window.clone()) {
             return Some(w);
         }
-        (!self.window.is_desktop && !self.window.is_self).then(|| self.window.clone())
+        win::looks_like_game(&self.window).then(|| self.window.clone())
     }
 }
 
@@ -52,7 +54,7 @@ fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
     app.state::<AppState>()
 }
 
-fn notify(app: &AppHandle, monitor: Rect, payload: serde_json::Value, cue: Option<Cue>) {
+pub(crate) fn notify(app: &AppHandle, monitor: Rect, payload: serde_json::Value, cue: Option<Cue>) {
     let st = state(app);
     let s = st.settings.read().clone();
     if let Some(c) = cue {
@@ -241,43 +243,67 @@ fn finish_clip(
     let stem = library::sanitize_file_name(&format!("{name} {}", timestamp()));
     let out = library::unique_path(&dir, &stem, "mp4");
 
-    // 1) The game's own window recording: instant, and correct even when the
-    //    game is behind other windows.
-    let mut saved: Option<(f64, u32, u32)> = None;
+    // 1) The game's own window recording: correct even when the game is
+    //    behind other windows. 2) Otherwise the screen recording, cropped to
+    //    the window when the game is a non-fullscreen window in the foreground.
+    let mut plans: Vec<(&Session, recorder::ClipPlan, Option<Rect>)> = Vec::new();
     if target == Target::Game {
         if let Some(g) = game {
-            match recorder::save_clip(g, press_us, s.clip_seconds, None, &out) {
-                Ok(d) => saved = Some((d, g.out_w, g.out_h)),
+            match recorder::plan_clip(g, press_us, s.clip_seconds as f64) {
+                Ok(p) => plans.push((g, p, None)),
                 Err(e) => eprintln!("game clip: {e}"),
             }
         }
     }
-    // 2) Otherwise cut from the screen recording (cropped to the window when
-    //    the game is a non-fullscreen window in the foreground).
-    if saved.is_none() {
-        let crop = match (target, game_window) {
-            (Target::Game, Some(w)) => recorder::crop_for_window(session, &win::window_info(w.hwnd).client),
-            _ => None,
-        };
-        if crop.is_some() {
-            notify(app, mon, json!({ "type": "toast", "variant": "saving", "title": "saving" }), None);
-        }
-        let d = recorder::save_clip(session, press_us, s.clip_seconds, crop, &out).map_err(|e| (mon, e))?;
-        let (w, h) = crop.map(|r| (r.w as u32, r.h as u32)).unwrap_or((session.out_w, session.out_h));
-        saved = Some((d, w, h));
+    let crop = match (target, game_window) {
+        (Target::Game, Some(w)) if plans.is_empty() => recorder::crop_for_window(session, &win::window_info(w.hwnd).client),
+        _ => None,
+    };
+    match recorder::plan_clip(session, press_us, s.clip_seconds as f64) {
+        Ok(p) => plans.push((session, p, crop)),
+        Err(e) if plans.is_empty() => return Err((mon, e)),
+        Err(_) => {}
     }
-    let (duration, w, h) = saved.unwrap();
+
+    // Like Medal: the clip is there the moment you press the key. The toast
+    // (with a thumbnail taken straight from the buffer) shows right away and
+    // the file is written behind it, which only takes as long as the disk
+    // needs to write it (nothing is re-encoded).
+    let (id, thumb) = st.library.id_and_thumb(&out).ok_or((mon, "Library error".to_string()))?;
+    let (first_session, first_plan, _) = &plans[0];
+    let has_thumb = recorder::clip_thumb(first_session, first_plan, &thumb);
+    notify(
+        app,
+        mon,
+        json!({ "type": "toast", "variant": "clip", "title": "clipSaved", "seconds": first_plan.duration.round(), "thumb": has_thumb.then(|| thumb.to_string_lossy().to_string()), "id": id }),
+        None,
+    );
+
+    let mut saved: Option<(f64, u32, u32)> = None;
+    let mut last_err = String::new();
+    for (sess, plan, crop) in &plans {
+        match recorder::write_clip(sess, plan, *crop, &out) {
+            Ok(()) => {
+                let (w, h) = crop.map(|r| (r.w as u32, r.h as u32)).unwrap_or((sess.out_w, sess.out_h));
+                saved = Some((plan.duration, w, h));
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let Some((duration, w, h)) = saved else {
+        let _ = std::fs::remove_file(&thumb);
+        return Err((mon, last_err));
+    };
     let item = st
         .library
         .add(&out, Meta { title: stem.clone(), game: name, favorite: false, created: chrono::Local::now().timestamp_millis(), duration, width: w, height: h })
         .ok_or((mon, "Library error".to_string()))?;
     let removed = st.library.enforce_limit(s.storage_limit_gb);
-    notify(
-        app,
-        mon,
-        json!({ "type": "toast", "variant": "clip", "title": "clipSaved", "seconds": duration.round(), "thumb": item.thumb, "id": item.id }),
-        None,
-    );
+    if s.clip_clipboard {
+        // Ready to paste into Discord & co.
+        let _ = copy_files(&[out.clone()]);
+    }
     let _ = app.emit("library-changed", json!({ "added": item, "removed": removed }));
     Ok(())
 }
