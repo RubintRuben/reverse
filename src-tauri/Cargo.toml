@@ -1,6 +1,6 @@
 [package]
 name = "reverse"
-version = "0.1.1"
+version = "0.1.2"
 description = "Reverse - lightweight game clipping for Windows"
 authors = ["RubintRuben"]
 edition = "2021"
