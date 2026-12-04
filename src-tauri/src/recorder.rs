@@ -1,6 +1,6 @@
 //! The replay buffer.
 //!
-//! One ffmpeg process captures the monitor with Windows.Graphics.Capture,
+//! One ffmpeg process captures the monitor (Desktop Duplication),
 //! encodes on the GPU and writes half-second MPEG-TS segments into a ring of
 //! files on disk. While a game is running a second, identical pipeline records
 //! just the game's window, so "clip the game" works even when you have
@@ -72,6 +72,11 @@ impl Pipe {
     fn dead(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }
+    /// Makes sure the process is gone, keeping the session.
+    fn reap(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 struct Config {
@@ -103,7 +108,7 @@ fn even(v: f64) -> u32 {
     ((v / 2.0).floor() as u32 * 2).max(2)
 }
 
-/// Output size for a source of `w`×`h` with the "resolution" setting applied.
+/// Output size for a source of `w`Ă—`h` with the "resolution" setting applied.
 fn fit(w: f64, h: f64, setting: &str) -> (u32, u32) {
     let target_h: f64 = setting.parse().unwrap_or(0.0);
     if target_h > 0.0 && target_h < h {
@@ -192,10 +197,10 @@ impl Recorder {
         let (out_w, out_h) = fit(monitor.rect.w as f64, monitor.rect.h as f64, &s.resolution);
         let dir = buffer_root.join("session");
         let epoch_us = now_us();
-        let source = format!("gfxcapture=hmonitor={}", monitor.handle);
+        let source = screen_source(encoder, &monitor, out_w, out_h);
         let has_audio = s.record_system_audio || s.record_mic;
 
-        let mut child = spawn_pipeline(s, encoder, &source, out_w, out_h, &dir, epoch_us, has_audio, Some(self.log.clone()))?;
+        let mut child = spawn_pipeline(s, encoder, &source, out_w, out_h, &dir, epoch_us, has_audio, Some(self.log.clone()), None)?;
         if s.high_priority {
             win::set_high_priority(&child);
         }
@@ -261,9 +266,9 @@ impl Recorder {
         let (out_w, out_h) = fit(cw, ch, &s.resolution);
         let monitor = win::monitor_for_rect(&w.client).or_else(|| self.session().map(|x| x.monitor)).ok_or("no monitor")?;
         let epoch_us = now_us();
-        let source = format!("gfxcapture=hwnd={}", w.hwnd);
+        let source = Source::Wgc(format!("hwnd={}", w.hwnd));
         let has_audio = self.audio.is_some();
-        let mut child = spawn_pipeline(&s, &encoder, &source, out_w, out_h, &dir, epoch_us, has_audio, None)?;
+        let mut child = spawn_pipeline(&s, &encoder, &source, out_w, out_h, &dir, epoch_us, has_audio, None, None)?;
         if let (Some(a), Some(stdin)) = (&self.audio, child.stdin.take()) {
             a.attach(stdin, epoch_us);
         }
@@ -294,27 +299,136 @@ impl Recorder {
     pub fn game_crashed(&mut self) -> bool {
         self.game.as_mut().map(|p| p.dead()).unwrap_or(false)
     }
+
+    /// Restarts a screen capture that died, in place: same clock, same folder
+    /// and segment ring, same audio mix, so the replay buffer keeps everything
+    /// recorded before. Desktop Duplication loses access every time a game
+    /// enters or leaves exclusive fullscreen (start, alt-tab), and ffmpeg's
+    /// ddagrab exits then. Fails if the display size changed meanwhile; the
+    /// caller then starts over.
+    pub fn resume(&mut self) -> Result<(), String> {
+        let (s, encoder) = match &self.cfg {
+            Some(c) => (c.settings.clone(), c.encoder.clone()),
+            None => return Err("not recording".into()),
+        };
+        let Some(mut old) = self.main.take() else { return Err("not recording".into()) };
+        old.reap();
+        let session = old.session;
+        let monitor = win::monitors().into_iter().find(|m| m.handle == session.monitor.handle).ok_or("display gone")?;
+        if (monitor.rect.w, monitor.rect.h) != (session.monitor.rect.w, session.monitor.rect.h) {
+            return Err("display size changed".into());
+        }
+        let source = screen_source(&encoder, &monitor, session.out_w, session.out_h);
+        let list = read_list(&session.dir);
+        keep_list(&session.dir, &list);
+        let segment = list.last().map(|l| segment_index(&l.file) + 1).unwrap_or(0);
+        // Join the mix a moment ahead, so not a single sample is missed or doubled.
+        let audio_sample = self.audio.as_ref().map(|a| a.sample_at(now_us() + 150_000)).unwrap_or(0);
+        let resume = Resume { segment, audio_sample };
+        let (w, h, dir, epoch) = (session.out_w, session.out_h, session.dir.clone(), session.epoch_us);
+        let mut child = spawn_pipeline(&s, &encoder, &source, w, h, &dir, epoch, self.audio.is_some(), Some(self.log.clone()), Some(&resume))?;
+        if s.high_priority {
+            win::set_high_priority(&child);
+        }
+        if let (Some(a), Some(stdin)) = (&self.audio, child.stdin.take()) {
+            a.set_main(stdin, audio_sample);
+        }
+        self.main = Some(Pipe { child, session });
+        self.status.state = "recording".into();
+        self.status.error = None;
+        Ok(())
+    }
+}
+
+/// Where a resumed capture continues.
+pub struct Resume {
+    /// Number of the first new segment file.
+    segment: u32,
+    /// First audio sample of the mix the new process gets.
+    audio_sample: u64,
+}
+
+fn segment_index(file: &str) -> u32 {
+    file.trim_start_matches('s').trim_end_matches(".ts").parse().unwrap_or(0)
+}
+
+/// Before a capture resumes into the same folder: the new ffmpeg rewrites
+/// list.csv with only its own segments, so remember the earlier ones.
+fn keep_list(dir: &Path, list: &[Segment]) {
+    let text: String = list.iter().map(|s| format!("{},{:.6},{:.6}\n", s.file, s.start, s.end)).collect();
+    let tmp = dir.join("prev.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(tmp, dir.join("prev.csv"));
+    }
+}
+
+/// Where the frames come from.
+pub enum Source {
+    /// DXGI Desktop Duplication (ffmpeg ddagrab), output index on the default
+    /// adapter. Used for the screen: unlike Windows Graphics Capture it leaves
+    /// the real mouse cursor alone (WGC display capture makes the cursor vanish
+    /// in fullscreen games) and is what Discord/OBS's DXGI capture coexist with.
+    Dda(u32),
+    /// Windows Graphics Capture (ffmpeg gfxcapture): "hmonitor=â€¦" or "hwnd=â€¦".
+    Wgc(String),
+}
+
+/// Desktop Duplication for the screen when it can be used as-is: native size
+/// (d3d11 scaling of its frames fails) and an encoder whose colour handling
+/// was checked (NVENC converts its BGRA input as BT.601 limited range; the
+/// software path converts on the CPU). Otherwise Windows Graphics Capture.
+fn screen_source(encoder: &str, monitor: &win::MonitorInfo, out_w: u32, out_h: u32) -> Source {
+    let native = out_w == monitor.rect.w as u32 && out_h == monitor.rect.h as u32;
+    let checked = encoder.ends_with("_nvenc") || encoder == "libx264";
+    if native && checked {
+        if let Some(i) = win::dda_output_index(monitor.handle) {
+            return Source::Dda(i);
+        }
+    }
+    Source::Wgc(format!("hmonitor={}", monitor.handle))
+}
+
+/// ddagrab tags its frames as full-range RGB ("pc, gbr"), and NVENC copies
+/// those tags into the stream even though it converts to limited-range
+/// BT.601 YUV, so players would show wrong colours. Rewrite the stream tags.
+fn dda_color_fix(encoder: &str) -> Option<&'static str> {
+    if !encoder.ends_with("_nvenc") {
+        return None;
+    }
+    Some(if encoder.starts_with("hevc") {
+        "hevc_metadata=video_full_range_flag=0:matrix_coefficients=6"
+    } else if encoder.starts_with("av1") {
+        "av1_metadata=color_range=0:matrix_coefficients=6"
+    } else {
+        "h264_metadata=video_full_range_flag=0:matrix_coefficients=6"
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_pipeline(
     s: &Settings,
     encoder: &str,
-    source: &str,
+    source: &Source,
     out_w: u32,
     out_h: u32,
     dir: &Path,
     epoch_us: i64,
     has_audio: bool,
     log: Option<Arc<Mutex<VecDeque<String>>>>,
+    resume: Option<&Resume>,
 ) -> Result<Child, String> {
-    let _ = std::fs::remove_dir_all(dir);
+    if resume.is_none() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create buffer folder: {e}"))?;
     let fps = s.fps;
     let wrap = wrap_segments(s);
 
     let mut cmd = win::ffmpeg();
-    cmd.args(["-loglevel", "error"]);
+    // Keep our timestamps as they are (time since epoch_us). Without this a
+    // resumed capture, which starts minutes into the clock, would get the gap
+    // filled with minutes of copies of its first frame.
+    cmd.args(["-loglevel", "error", "-copyts"]);
     if has_audio {
         // Raw float PCM from our mixer. Sample 0 == epoch_us, exactly like the
         // video's setpts below, so audio and video line up by construction.
@@ -325,10 +439,14 @@ fn spawn_pipeline(
     // own capture timestamps; the first frame anchors them to the wall clock so
     // they line up with the audio, and `fps` picks evenly spaced frames.
     let cap = (fps * 2).max(240);
-    let mut graph = format!(
-        "{source}:max_framerate={cap}:capture_cursor={}:display_border=0:width={out_w}:height={out_h}:resize_mode=scale_aspect,setpts='if(eq(N,0),st(0,RTCTIME-PTS*TB*1000000));(ld(0)+PTS*TB*1000000-{epoch_us})/(TB*1000000)'",
-        s.capture_cursor as u8,
-    );
+    let head = match source {
+        Source::Dda(idx) => format!("ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={}", s.capture_cursor as u8),
+        Source::Wgc(target) => format!(
+            "gfxcapture={target}:max_framerate={cap}:capture_cursor={}:display_border=0:width={out_w}:height={out_h}:resize_mode=scale_aspect",
+            s.capture_cursor as u8
+        ),
+    };
+    let mut graph = format!("{head},setpts='if(eq(N,0),st(0,RTCTIME-PTS*TB*1000000));(ld(0)+PTS*TB*1000000-{epoch_us})/(TB*1000000)'");
     if s.constant_fps {
         graph.push_str(&format!(",fps={fps}"));
     }
@@ -341,16 +459,20 @@ fn spawn_pipeline(
         // only runs the graph when audio arrives, so the screen capture was
         // polled ~15 times a second and the rest of the 60 fps were repeats
         // (measured: 14 new images/s shared vs 59/s split).
+        // A resumed capture joins the mix later: its sample 0 is a later one.
+        // (-itsoffset does not work here: with -copyts the piped audio would
+        // still start at 0 and ffmpeg waits for it to catch up with the video.)
+        let shift = resume.map(|r| format!("asetpts=PTS+{:.6}/TB,", r.audio_sample as f64 / 48000.0)).unwrap_or_default();
         let audio = if s.separate_tracks {
             for t in ["[a0]", "[a1]", "[a2]"] {
                 maps.extend(["-map".to_string(), t.to_string()]);
             }
-            "[0:a]asplit=3[x][y][z];[x]pan=stereo|c0=c0+c2|c1=c1+c3[a0];[y]pan=stereo|c0=c0|c1=c1[a1];[z]pan=stereo|c0=c2|c1=c3[a2]"
+            format!("[0:a]{shift}asplit=3[x][y][z];[x]pan=stereo|c0=c0+c2|c1=c1+c3[a0];[y]pan=stereo|c0=c0|c1=c1[a1];[z]pan=stereo|c0=c2|c1=c3[a2]")
         } else {
             maps.extend(["-map".to_string(), "[a0]".to_string()]);
-            "[0:a]pan=stereo|c0=c0+c2|c1=c1+c3[a0]"
+            format!("[0:a]{shift}pan=stereo|c0=c0+c2|c1=c1+c3[a0]")
         };
-        cmd.args(["-filter_complex", audio]);
+        cmd.args(["-filter_complex", &audio]);
     }
     cmd.args(&maps);
     cmd.args(encoder::video_args(&VideoParams {
@@ -360,7 +482,12 @@ fn spawn_pipeline(
         vbr: s.rate_control == "vbr",
         preset: &s.quality_preset,
     }));
-    cmd.args(["-force_key_frames", &format!("expr:gte(t,n_forced*{SEG})")]);
+    // A keyframe every SEG seconds, counted from the first frame (which is not
+    // at 0 for a resumed capture).
+    cmd.args(["-force_key_frames", &format!("expr:if(isnan(prev_forced_t),1,gte(t-prev_forced_t,{}))", SEG - 0.001)]);
+    if let (Source::Dda(_), Some(bsf)) = (source, dda_color_fix(encoder)) {
+        cmd.args(["-bsf:v", bsf]);
+    }
     if has_audio {
         cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", s.audio_bitrate_kbps)]);
         if s.separate_tracks {
@@ -369,6 +496,9 @@ fn spawn_pipeline(
     }
     cmd.args(["-f", "segment", "-segment_time", &SEG.to_string(), "-segment_format", "mpegts", "-reset_timestamps", "0"]);
     cmd.args(["-segment_wrap", &wrap.to_string()]);
+    if let Some(r) = resume {
+        cmd.args(["-segment_start_number", &(r.segment % wrap.max(1)).to_string()]);
+    }
     cmd.args(["-segment_list", &dir.join("list.csv").to_string_lossy()]);
     cmd.args(["-segment_list_type", "csv", "-segment_list_size", &(wrap - 5).to_string()]);
     cmd.arg(dir.join("s%05d.ts"));
@@ -402,14 +532,35 @@ pub(crate) struct Segment {
     pub end: f64,
 }
 
+/// The finished segments of a recording, oldest first. After the capture was
+/// resumed (see `Recorder::resume`) this includes the earlier run's segments
+/// that the new run has not overwritten yet.
 pub(crate) fn read_list(dir: &Path) -> Vec<Segment> {
-    let Ok(text) = std::fs::read_to_string(dir.join("list.csv")) else { return vec![] };
+    let cur = parse_list(&dir.join("list.csv"));
+    let prev_path = dir.join("prev.csv");
+    let Some(cutoff) = std::fs::metadata(&prev_path).and_then(|m| m.modified()).ok() else { return cur };
+    let first = cur.first().map(|s| s.start).unwrap_or(f64::MAX);
+    // A file written after prev.csv belongs to the new run (reused ring slot).
+    let untouched = |f: &str| std::fs::metadata(dir.join(f)).and_then(|m| m.modified()).map(|m| m <= cutoff).unwrap_or(false);
+    let mut out: Vec<Segment> = parse_list(&prev_path)
+        .into_iter()
+        .filter(|s| s.start < first - 0.01 && !cur.iter().any(|c| c.file == s.file) && untouched(&s.file))
+        .collect();
+    out.extend(cur);
+    out
+}
+
+fn parse_list(path: &Path) -> Vec<Segment> {
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
     text.lines()
         .filter_map(|l| {
             let mut p = l.rsplitn(3, ',');
-            let end = p.next()?.trim().parse().ok()?;
-            let start = p.next()?.trim().parse().ok()?;
+            let end: f64 = p.next()?.trim().parse().ok()?;
+            let start: f64 = p.next()?.trim().parse().ok()?;
             let file = p.next()?.trim().trim_matches('"').to_string();
+            // ffmpeg lists the first segment as starting at 0, which for a
+            // resumed capture is minutes too early. Segments are SEG long.
+            let start = if start == 0.0 { (end - SEG).max(0.0) } else { start };
             Some(Segment { file, start, end })
         })
         .collect()
@@ -454,7 +605,7 @@ pub fn plan_clip(session: &Session, press_us: i64, seconds: f64) -> Result<ClipP
     }
     let list = read_list(&session.dir);
     let Some(last) = list.last() else {
-        return Err("The replay buffer is still empty – try again in a moment.".into());
+        return Err("The replay buffer is still empty â€“ try again in a moment.".into());
     };
     if last.end < t_press - 3.0 {
         return Err("stale".into()); // this recording stopped producing frames

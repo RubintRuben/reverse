@@ -328,3 +328,25 @@ pub fn storage_info(st: State<AppState>) -> StorageInfo {
 pub fn toggle_recording(app: AppHandle) {
     std::thread::spawn(move || crate::screenrec::toggle(&app));
 }
+
+// Other apps (Settings → About).
+
+#[tauri::command]
+pub async fn app_release(repo: String) -> Result<crate::apps::Release, String> {
+    crate::apps::latest(&repo).await
+}
+
+#[tauri::command]
+pub async fn app_download(app: AppHandle, repo: String) -> Result<String, String> {
+    crate::apps::download(&app, &repo).await.map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn app_open(app: AppHandle, path: String) -> Result<(), String> {
+    crate::apps::open(&app, std::path::Path::new(&path))
+}
+
+#[tauri::command]
+pub fn app_reveal(path: String) {
+    win::reveal_in_explorer(std::path::Path::new(&path));
+}

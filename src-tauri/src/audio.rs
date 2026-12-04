@@ -66,11 +66,19 @@ struct Secondary {
     tx: std::sync::mpsc::SyncSender<Vec<u8>>,
 }
 
+/// The main consumer (the screen recording). Replaceable, so a restarted
+/// ffmpeg picks the mix up again where the old one stopped.
+struct Main {
+    start_sample: u64,
+    sink: Box<dyn Write + Send>,
+}
+
 pub struct AudioPipeline {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     epoch_us: i64,
     secondary: Arc<Mutex<Option<Secondary>>>,
+    main: Arc<Mutex<Option<Main>>>,
 }
 
 impl AudioPipeline {
@@ -79,12 +87,14 @@ impl AudioPipeline {
         system: Option<String>,
         mic: Option<String>,
         volumes: Arc<Volumes>,
-        mut sink: impl Write + Send + 'static,
+        sink: impl Write + Send + 'static,
         epoch_us: i64,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let secondary: Arc<Mutex<Option<Secondary>>> = Arc::new(Mutex::new(None));
         let secondary_m = secondary.clone();
+        let main = Arc::new(Mutex::new(Some(Main { start_sample: 0, sink: Box::new(sink) })));
+        let main_m = main.clone();
         let mut threads = Vec::new();
         let mut sources: Vec<(usize, Arc<Source>)> = Vec::new();
 
@@ -167,15 +177,35 @@ impl AudioPipeline {
                                 *sec = None;
                             }
                         }
-                        if sink.write_all(bytes).is_err() {
-                            break; // ffmpeg went away; the recorder watchdog restarts everything
+                        let mut m = main_m.lock();
+                        if let Some(x) = m.as_mut() {
+                            if target > x.start_sample {
+                                let skip = x.start_sample.saturating_sub(chunk_start) as usize;
+                                x.start_sample = target;
+                                if x.sink.write_all(&bytes[skip * 16..]).is_err() {
+                                    // ffmpeg went away; the watchdog restarts it and
+                                    // hands us its new input (set_main).
+                                    *m = None;
+                                }
+                            }
                         }
                     }
                 })
                 .expect("spawn mixer"),
         );
 
-        Self { stop, threads, epoch_us, secondary }
+        Self { stop, threads, epoch_us, secondary, main }
+    }
+
+    /// The first whole sample at/after the wall-clock time `us`.
+    pub fn sample_at(&self, us: i64) -> u64 {
+        ((us - self.epoch_us).max(0) as f64 * RATE as f64 / 1e6).ceil() as u64
+    }
+
+    /// Feeds the mix to a new main consumer, starting with sample `start_sample`
+    /// (its sample 0 must be timestamped as `start_sample / RATE`).
+    pub fn set_main(&self, sink: impl Write + Send + 'static, start_sample: u64) {
+        *self.main.lock() = Some(Main { start_sample, sink: Box::new(sink) });
     }
 
     /// Starts feeding a copy of the mix to `sink`, beginning with the sample

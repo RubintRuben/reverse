@@ -128,6 +128,10 @@ export const api = {
   suspendHotkeys: (suspended) => invoke('suspend_hotkeys', { suspended }),
   prepareUpdate: () => invoke('prepare_update'),
   quit: () => invoke('quit_app'),
+  appRelease: (repo) => invoke('app_release', { repo }),
+  appDownload: (repo) => invoke('app_download', { repo }),
+  appOpen: (path) => invoke('app_open', { path }),
+  appReveal: (path) => invoke('app_reveal', { path }),
 };
 
 export function replaceItem(item, oldId = item.id) {

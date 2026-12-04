@@ -45,6 +45,8 @@ export function installMocks() {
     list_encoders: () => ({ active: 'h264_nvenc', list: [{ id: 'h264_nvenc', label: 'NVIDIA NVENC · H.264', available: true }, { id: 'h264_amf', label: 'AMD AMF · H.264', available: false }] }),
     storage_info: () => ({ libraryBytes: 4.2e9, clips: 11, screenshots: 3, bufferEstimateBytes: 2.3e8, freeBytes: 3.1e11, bufferFreeBytes: 3.1e11, libraryDir: settings.libraryDir, bufferDir: 'C:\\Users\\you\\AppData\\Local\\app.reverse.clipper\\buffer' }),
     get_filmstrip: () => '',
+    app_release: () => ({ version: '2.4.1', file: 'Downloader.exe', size: 80961358 }),
+    app_download: () => new Promise((r) => setTimeout(() => r('C:\\Users\\you\\Downloads\\Downloader.exe'), 1500)),
     'plugin:app|version': () => '0.1.0',
     'plugin:event|listen': () => 1,
     'plugin:event|unlisten': () => null,

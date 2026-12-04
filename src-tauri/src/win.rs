@@ -102,6 +102,48 @@ pub fn find_monitor(id: &str) -> Option<MonitorInfo> {
         .cloned()
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
+    fn QueryUnbiasedInterruptTime(t: *mut u64) -> i32;
+}
+
+/// Milliseconds the PC has spent in sleep or hibernation since boot. (The
+/// tick count includes that time, the unbiased interrupt time does not.) A
+/// busy system that merely stalls for a while does not count.
+pub fn asleep_ms() -> u64 {
+    unsafe {
+        let mut unbiased = 0u64;
+        QueryUnbiasedInterruptTime(&mut unbiased);
+        GetTickCount64().saturating_sub(unbiased / 10_000)
+    }
+}
+
+/// The Desktop Duplication output index of a monitor, as ffmpeg's ddagrab
+/// counts it: outputs of the default (first) adapter. None if the monitor is
+/// driven by another adapter.
+pub fn dda_output_index(hmonitor: isize) -> Option<u32> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        for i in 0..16 {
+            let Ok(out) = adapter.EnumOutputs(i) else { break };
+            if let Ok(desc) = out.GetDesc() {
+                if desc.Monitor.0 as isize == hmonitor {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// True when the window fills (≥ 98 %) the monitor it is on: fullscreen or
+/// borderless fullscreen.
+pub fn covers_monitor(w: &WindowInfo) -> bool {
+    monitor_for_rect(&w.client).map(|m| w.client.intersect(&m.rect).map(|i| i.area()).unwrap_or(0) as f64 >= m.rect.area() as f64 * 0.98).unwrap_or(false)
+}
+
 pub fn monitor_for_rect(r: &Rect) -> Option<MonitorInfo> {
     let all = monitors();
     all.iter()

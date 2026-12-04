@@ -5,6 +5,7 @@
   import { pageIn } from '../lib/motion.js';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { getVersion } from '@tauri-apps/api/app';
+  import { listen } from '@tauri-apps/api/event';
   import Icon from './ui/Icon.svelte';
   import Row from './ui/Row.svelte';
   import Toggle from './ui/Toggle.svelte';
@@ -48,7 +49,45 @@
   onMount(() => {
     refresh();
     getVersion().then((v) => (version = v));
+    const un = listen('app-download', ({ payload: p }) => {
+      const a = apps[p.repo];
+      if (a?.busy) a.pct = p.total ? Math.floor((p.received / p.total) * 100) : 0;
+    });
+    return () => un.then((f) => f());
   });
+
+  // Other apps by the same author, downloaded from their latest GitHub release.
+  const otherApps = [
+    { repo: 'RubintRuben/ytdownloader', name: 'Downloader', icon: '/apps/downloader.png', desc: 'appDownloaderDesc' },
+  ];
+  let apps = $state(Object.fromEntries(otherApps.map((a) => [a.repo, { release: null, busy: false, pct: 0, path: '', error: '' }])));
+  $effect(() => {
+    if (section !== 'about') return;
+    for (const a of otherApps) {
+      const st = apps[a.repo];
+      if (!st.release) api.appRelease(a.repo).then((r) => (st.release = r)).catch(() => {});
+    }
+  });
+  async function downloadApp(repo) {
+    const st = apps[repo];
+    st.busy = true;
+    st.pct = 0;
+    st.error = '';
+    try {
+      st.path = await api.appDownload(repo);
+    } catch (e) {
+      st.error = String(e);
+    }
+    st.busy = false;
+  }
+  async function openApp(repo) {
+    const st = apps[repo];
+    try {
+      await api.appOpen(st.path);
+    } catch (e) {
+      st.error = String(e);
+    }
+  }
   $effect(() => {
     // keep the disk estimate fresh
     s.clipSeconds; s.bitrateMbps; s.libraryDir; s.bufferDir;
@@ -437,12 +476,11 @@
           <h2>{t('sAbout')}</h2>
           <div class="card about">
             <img src="/logo.svg" alt="" width="64" height="64" />
-            <div>
+            <div class="ainfo">
               <div class="aname">Reverse</div>
               <div class="muted">{t('version', { v: version })}</div>
               <div class="faint small">{t('updateHint')}</div>
             </div>
-            <div class="grow"></div>
             <button class="btn primary" disabled={checking} onclick={check}>
               <span class:spin={checking}><Icon name="refresh" size={15} /></span>
               {checking ? t('checking') : t('checkUpdates')}
@@ -454,6 +492,35 @@
               <Toggle checked={s.checkUpdates} onchange={(v) => setSetting({ checkUpdates: v })} />
             </Row>
           </div>
+          <h3 class="sub">{t('otherApps')}</h3>
+          {#each otherApps as a}
+            {@const st = apps[a.repo]}
+            <div class="card oapp">
+              <img src={a.icon} alt="" width="52" height="52" />
+              <div class="oinfo">
+                <div class="oname">
+                  {a.name}
+                  {#if st.release}<span class="faint small">v{st.release.version}{st.release.size ? ` · ${fmtBytes(st.release.size)}` : ''}</span>{/if}
+                </div>
+                <div class="muted small">{t(a.desc)}</div>
+                {#if st.busy}
+                  <div class="obar"><span style="width: {st.pct}%"></span></div>
+                {:else if st.error}
+                  <div class="oerr small">{t('appDownloadFailed', { e: st.error })}</div>
+                {:else if st.path}
+                  <div class="ok small" in:fly={{ y: 4, duration: 220 }}><Icon name="check" size={13} />{t('appDownloaded')}</div>
+                {/if}
+              </div>
+              {#if st.path && !st.busy}
+                <button class="btn" title={t('appShow')} onclick={() => api.appReveal(st.path)}><Icon name="folder" size={15} /></button>
+                <button class="btn primary" onclick={() => openApp(a.repo)}><Icon name="play" size={15} />{t('appOpen')}</button>
+              {:else}
+                <button class="btn primary" disabled={st.busy} onclick={() => downloadApp(a.repo)}>
+                  <Icon name="export" size={15} />{st.busy ? t('appDownloading', { p: st.pct }) : t('appDownload')}
+                </button>
+              {/if}
+            </div>
+          {/each}
         {/if}
       </div>
     {/key}
@@ -519,10 +586,21 @@
   .posgrid.two { grid-template-columns: repeat(2, 42px); }
   .pos span.rdot { width: 9px; height: 9px; border-radius: 50%; }
   .pos.on span.rdot { background: #ff2d4a; }
-  .about { display: flex; align-items: center; gap: 16px; padding: 18px; }
+  .about { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 18px; }
+  .ainfo { flex: 1; min-width: 180px; }
+  .about .btn, .oapp .btn { flex: none; }
   .about img { filter: drop-shadow(0 8px 18px rgb(0 0 0 / 0.3)); }
   .aname { font-size: 20px; font-weight: 800; }
   .small { font-size: 12px; margin-top: 2px; }
   .spin { display: flex; animation: spin 0.9s linear infinite; }
   .ok { display: flex; align-items: center; gap: 6px; color: var(--success); font-weight: 600; margin: -4px 0 14px; }
+  .oapp { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 14px 16px; }
+  .oapp img { flex: none; border-radius: 12px; filter: drop-shadow(0 6px 14px rgb(0 0 0 / 0.25)); }
+  .oinfo { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 3px; }
+  .oname { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 8px; font-size: 16px; font-weight: 800; }
+  .oname .small { margin: 0; font-weight: 500; white-space: nowrap; }
+  .oinfo .ok { margin: 4px 0 0; }
+  .oerr { color: var(--danger, #ef4444); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .obar { height: 6px; margin-top: 6px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+  .obar span { display: block; height: 100%; background: var(--grad); border-radius: 99px; transition: width 200ms linear; }
 </style>

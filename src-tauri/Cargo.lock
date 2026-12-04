@@ -3063,6 +3063,8 @@ dependencies = [
  "clipboard-win",
  "image",
  "parking_lot",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

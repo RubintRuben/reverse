@@ -1,4 +1,5 @@
 mod achievements;
+mod apps;
 mod audio;
 mod capture;
 mod commands;
@@ -220,6 +221,21 @@ fn track_game(st: &AppState) -> bool {
         r.last_game.clone().filter(|g| win::window_alive(g.hwnd, g.pid))
     };
     match candidate {
+        Some(g) if covers_recorded_screen(&r, &g) => {
+            // Fullscreen on the recorded screen: the screen recording already
+            // is the game. A second (window) capture would only double the
+            // GPU work, which also makes Discord's stream stutter.
+            if r.game_session().is_some() {
+                r.stop_game();
+                changed = true;
+            }
+            let name = g.display_name();
+            if r.status.game.as_deref() != Some(name.as_str()) {
+                r.status.game = Some(name);
+                changed = true;
+            }
+            r.last_game = Some(g);
+        }
         Some(g) => {
             let current = r.game_session().and_then(|s| s.window).map(|w| w.hwnd);
             let can_retry = r.game_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
@@ -241,28 +257,47 @@ fn track_game(st: &AppState) -> bool {
     changed
 }
 
+/// The game fills the monitor that the screen recording captures.
+fn covers_recorded_screen(r: &recorder::Recorder, g: &win::WindowInfo) -> bool {
+    let Some(s) = r.session() else { return false };
+    win::covers_monitor(g) && win::monitor_for_rect(&g.client).map(|m| m.handle) == Some(s.monitor.handle)
+}
+
 fn spawn_watchdog(app: AppHandle) {
     std::thread::Builder::new()
         .name("watchdog".into())
         .spawn(move || {
-            let mut last_wall = recorder::now_us();
+            let mut last_asleep = win::asleep_ms();
             let mut backoff_until = Instant::now();
             let mut monitors_sig = String::new();
+            let mut resumes: std::collections::VecDeque<Instant> = Default::default();
+            let mut tick = 0u32;
             loop {
-                std::thread::sleep(Duration::from_millis(1000));
+                // Check often: a capture that died (a game switching in or out
+                // of exclusive fullscreen) should be back within a moment.
+                std::thread::sleep(Duration::from_millis(250));
+                tick = tick.wrapping_add(1);
                 let st = app.state::<AppState>();
                 if st.quitting.load(Ordering::Relaxed) {
                     break;
                 }
-                let now = recorder::now_us();
-                let slept = now - last_wall > 6_000_000 || now < last_wall;
-                last_wall = now;
+                // Woke from sleep: captures may be stale. (Not just a long gap
+                // between ticks: a game going fullscreen can stall the PC for
+                // many seconds, and starting over would throw the buffer away.)
+                let asleep = win::asleep_ms();
+                let slept = asleep > last_asleep + 2000;
+                last_asleep = asleep;
 
                 // Only react to displays being added/removed: resolution changes
                 // (e.g. a game going fullscreen) are handled by the capture itself.
-                let sig: String = win::monitors().iter().map(|m| m.id.clone()).collect::<Vec<_>>().join("|");
-                let display_changed = !monitors_sig.is_empty() && sig != monitors_sig;
-                monitors_sig = sig;
+                // Everything but the crash check runs once a second.
+                let slow = tick % 4 == 0;
+                let mut display_changed = false;
+                if slow {
+                    let sig: String = win::monitors().iter().map(|m| m.id.clone()).collect::<Vec<_>>().join("|");
+                    display_changed = !monitors_sig.is_empty() && sig != monitors_sig;
+                    monitors_sig = sig;
+                }
 
                 let enabled = st.capture_wanted();
                 if !enabled {
@@ -275,6 +310,16 @@ fn spawn_watchdog(app: AppHandle) {
                     (crashed, r.is_running(), age, r.last_log())
                 };
                 if crashed {
+                    // First pick it up where it stopped, keeping the buffer.
+                    // Only a capture that keeps dying is restarted from scratch.
+                    resumes.retain(|t| t.elapsed() < Duration::from_secs(30));
+                    if resumes.len() < 8 {
+                        resumes.push_back(Instant::now());
+                        let ok = st.recorder.lock().resume().is_ok();
+                        if ok {
+                            continue;
+                        }
+                    }
                     let mut r = st.recorder.lock();
                     r.failures += 1;
                     let n = r.failures.min(5);
@@ -288,6 +333,9 @@ fn spawn_watchdog(app: AppHandle) {
                 }
                 if running && age > Duration::from_secs(60) {
                     st.recorder.lock().failures = 0;
+                }
+                if !slow {
+                    continue;
                 }
                 if running && track_game(&st) {
                     emit_status(&app);
@@ -485,6 +533,10 @@ pub fn run() {
             commands::prepare_update,
             commands::storage_info,
             commands::quit_app,
+            commands::app_release,
+            commands::app_download,
+            commands::app_open,
+            commands::app_reveal,
             commands::toggle_recording,
             wallpaper::wallpaper_env,
             wallpaper::wallpaper_inspect,

@@ -29,6 +29,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 trash = "5"
 clipboard-win = "5"
 windows-core = "0.61"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dependencies.windows]
